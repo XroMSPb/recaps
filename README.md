@@ -9,7 +9,7 @@ If you accidentally typed some text in the wrong layout, Ctrl-CapsLock should fi
 
 Pressing Shift-CapsLock cycles the case of the selected text or current field (lower -> UPPER -> Title Case) and fixes accidental inverted CapsLock typing.
 
-If you have more than two languages installed, you can select the ones you want to cycle through if you right click the application's icon.
+Right-click the tray icon and open **Settings** to enable, disable or reassign the shortcuts, choose and reorder the layouts in the cycle, and manage ignored applications, sound and the caret indicator. **Restore default shortcuts** resets the three action shortcuts and the two Alt+Shift assignments.
 
 The tray icon shows the language the active window is using, so you can tell at a glance what typing will produce. When switching layouts, a subtle floating badge briefly appears near your text caret or cursor showing the active language.
 
@@ -17,10 +17,17 @@ The menu on that icon also lets you:
 - Toggle the floating caret indicator and subtle sound feedback on switch.
 - Pause Recaps when CapsLock has to be CapsLock for a while.
 - Start Recaps with Windows normally or as Administrator (via Task Scheduler, allowing it to work inside elevated tools like Windows Terminal, Task Manager, etc. without UAC prompts).
-- Manage ignored applications via a dedicated dialog or quickly ignore the current active application.
+- Open Settings or quickly ignore the current active application.
 
-Also it improves language switching using Alt-Shift combination: LeftAlt-LeftShift will always switch to the first language installed,
-while RightAlt-RightShift will always switch to the second.
+By default LeftAlt-LeftShift selects the first enabled layout in the cycle and
+RightAlt-RightShift selects the second. Settings can assign a specific layout
+to either combination or disable that assignment in Recaps. Windows may
+handle Alt+Shift separately if its own shortcut is enabled.
+
+Turn off **Convert selected text when switching** if CapsLock should only
+change the layout. With **Correct the last word** enabled, the Correct layout
+action still uses a selection when present and otherwise corrects one word
+before the caret.
 
 Where it does not work
 ------------------------------------
@@ -44,6 +51,12 @@ http://www.gooli.org/
 
 Revision history
 ------------------------------------
+0.12	Fixed last-word correction for words containing punctuation keys,
+	such as Lj,hsq typed instead of Добрый.
+
+0.11	Added unified settings, configurable shortcuts and layout order,
+	explicit left/right Alt+Shift assignments, and last-word correction.
+
 0.10	Fixed repeated CapsLock actions, modifier handling in shortcuts,
 	and case conversion for Cyrillic text.
 

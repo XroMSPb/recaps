@@ -3,7 +3,7 @@
 ; (build.bat does this for you)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.10"
+  #define MyAppVersion "0.12"
 #endif
 #define MyAppName "Recaps"
 #define MyAppPublisher "gooli.org"

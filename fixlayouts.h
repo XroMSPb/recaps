@@ -24,7 +24,7 @@ void SetClipboardWindow(HWND hwnd);
 
 // The main function that converts the current selected text in the active 
 // window from one layout to another.
-void ConvertSelectedTextInActiveWindow(HWND focus, HKL hklSource, HKL hklTarget);
+void ConvertSelectedTextInActiveWindow(HWND focus, HKL hklSource, HKL hklTarget, bool correctLastWord);
 
 // Converts text in the active window only if text is already selected.
 // Does nothing if there is no current selection.

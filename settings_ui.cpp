@@ -1,20 +1,10 @@
 #include "stdafx.h"
 #include "settings_ui.h"
+#include "resource.h"
+#include <algorithm>
 #include <shellapi.h>
 
 #define TASK_NAME L"Recaps"
-#define DLG_CLASS L"RecapsIgnoredAppsDialog"
-
-#define IDC_LIST_APPS   201
-#define IDC_BTN_ADD     202
-#define IDC_BTN_REMOVE  203
-#define IDC_BTN_CLOSE   204
-
-extern void LoadIgnoredApps();
-extern BOOL IsAppIgnored(const WCHAR* app);
-extern void ToggleIgnoredApp(const WCHAR* app);
-extern WCHAR g_ignored[64][MAX_PATH];
-extern UINT g_ignoredCount;
 
 static BOOL RunCommandHidden(const WCHAR* exe, const WCHAR* params, BOOL asAdmin, DWORD* pExitCode)
 {
@@ -118,174 +108,319 @@ BOOL SetAdminAutostart(BOOL enable)
     }
 }
 
-///////////////////////////////////////////////////////////////////////////////
-// Blacklist GUI Window Implementation
-static HWND s_hDlgWnd = NULL;
-static HWND s_hList = NULL;
-static HFONT s_hFont = NULL;
-
-static void PopulateList(HWND hList)
+bool IsSupportedShortcut(Shortcut shortcut)
 {
-    SendMessage(hList, LB_RESETCONTENT, 0, 0);
-    LoadIgnoredApps();
-    for (UINT i = 0; i < g_ignoredCount; i++)
-    {
-        SendMessage(hList, LB_ADDSTRING, 0, (LPARAM)g_ignored[i]);
+    if (shortcut.key == 0)
+        return true;
+    if (shortcut.modifiers & ~(MOD_CONTROL | MOD_ALT | MOD_SHIFT))
+        return false;
+    // Leave the native Caps Lock chord available and keep plain typing intact.
+    if (shortcut.key == VK_CAPITAL)
+        return (shortcut.modifiers & MOD_ALT) == 0;
+    if ((shortcut.key >= 'A' && shortcut.key <= 'Z') ||
+        (shortcut.key >= '0' && shortcut.key <= '9'))
+        return (shortcut.modifiers & (MOD_CONTROL | MOD_ALT)) != 0;
+    return (shortcut.key >= VK_F1 && shortcut.key <= VK_F24) ||
+        shortcut.key == VK_SCROLL || shortcut.key == VK_INSERT;
+}
+
+bool SameShortcut(Shortcut first, Shortcut second)
+{
+    return first.key != 0 && first.key == second.key && first.modifiers == second.modifiers;
+}
+
+namespace {
+constexpr int KeyControls[] = {IDC_SWITCH_KEY, IDC_CORRECT_KEY, IDC_CASE_KEY};
+constexpr int ModifierControls[] = {IDC_SWITCH_MODIFIERS, IDC_CORRECT_MODIFIERS, IDC_CASE_MODIFIERS};
+constexpr int TargetControls[] = {IDC_LEFT_LAYOUT, IDC_RIGHT_LAYOUT};
+constexpr const WCHAR* ActionNames[] = {L"Switch layout", L"Correct layout", L"Cycle text case"};
+
+struct DialogContext {
+    SettingsDialogData& data;
+    std::array<std::vector<std::wstring>, 2> targets;
+};
+
+void AddChoice(HWND dialog, int control, const WCHAR* label, UINT value)
+{
+    LRESULT index = SendDlgItemMessage(dialog, control, CB_ADDSTRING, 0, (LPARAM)label);
+    if (index >= 0)
+        SendDlgItemMessage(dialog, control, CB_SETITEMDATA, index, value);
+}
+
+void SelectChoice(HWND dialog, int control, UINT value)
+{
+    LRESULT count = SendDlgItemMessage(dialog, control, CB_GETCOUNT, 0, 0);
+    for (LRESULT i = 0; i < count; i++) {
+        if (SendDlgItemMessage(dialog, control, CB_GETITEMDATA, i, 0) == (LRESULT)value) {
+            SendDlgItemMessage(dialog, control, CB_SETCURSEL, i, 0);
+            return;
+        }
+    }
+    SendDlgItemMessage(dialog, control, CB_SETCURSEL, 0, 0);
+}
+
+UINT GetChoice(HWND dialog, int control)
+{
+    LRESULT index = SendDlgItemMessage(dialog, control, CB_GETCURSEL, 0, 0);
+    return index == CB_ERR ? 0 : (UINT)SendDlgItemMessage(dialog, control, CB_GETITEMDATA, index, 0);
+}
+
+void ShowShortcuts(HWND dialog, const std::array<Shortcut, ShortcutCount>& shortcuts)
+{
+    for (size_t i = 0; i < shortcuts.size(); i++) {
+        SelectChoice(dialog, KeyControls[i], shortcuts[i].key);
+        SelectChoice(dialog, ModifierControls[i], shortcuts[i].modifiers);
     }
 }
 
-static LRESULT CALLBACK DlgWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
+bool ReadShortcuts(HWND dialog, std::array<Shortcut, ShortcutCount>& shortcuts)
 {
-    switch (uMsg)
-    {
-    case WM_COMMAND:
-        switch (LOWORD(wParam))
-        {
-        case IDC_BTN_ADD:
-            {
-                WCHAR filename[MAX_PATH] = L"";
-                OPENFILENAME ofn = {0};
-                ofn.lStructSize = sizeof(ofn);
-                ofn.hwndOwner = hWnd;
-                ofn.lpstrFilter = L"Applications (*.exe)\0*.exe\0All Files (*.*)\0*.*\0";
-                ofn.lpstrFile = filename;
-                ofn.nMaxFile = _countof(filename);
-                ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
-
-                if (GetOpenFileName(&ofn))
-                {
-                    const WCHAR* name = wcsrchr(filename, L'\\');
-                    name = name ? name + 1 : filename;
-                    if (name[0] != L'\0' && !IsAppIgnored(name))
-                    {
-                        ToggleIgnoredApp(name);
-                        PopulateList(s_hList);
-                    }
-                }
-                return 0;
-            }
-
-        case IDC_BTN_REMOVE:
-            {
-                int index = (int)SendMessage(s_hList, LB_GETCURSEL, 0, 0);
-                if (index != LB_ERR)
-                {
-                    WCHAR name[MAX_PATH];
-                    if (SendMessage(s_hList, LB_GETTEXT, index, (LPARAM)name) != LB_ERR)
-                    {
-                        ToggleIgnoredApp(name);
-                        PopulateList(s_hList);
-                    }
-                }
-                return 0;
-            }
-
-        case IDC_BTN_CLOSE:
-        case IDCANCEL:
-            DestroyWindow(hWnd);
-            return 0;
+    std::wstring error;
+    for (size_t i = 0; i < shortcuts.size(); i++) {
+        UINT key = GetChoice(dialog, KeyControls[i]);
+        shortcuts[i] = {key, key ? GetChoice(dialog, ModifierControls[i]) : 0};
+        EnableWindow(GetDlgItem(dialog, ModifierControls[i]), key != 0);
+        if (!IsSupportedShortcut(shortcuts[i]) && error.empty()) {
+            error = key == VK_CAPITAL
+                ? L"Alt+CapsLock is reserved for standard Caps Lock."
+                : L"Use Ctrl or Alt with a letter or digit.";
         }
-        break;
-
-    case WM_CLOSE:
-        DestroyWindow(hWnd);
-        return 0;
-
-    case WM_DESTROY:
-        if (s_hFont)
-        {
-            DeleteObject(s_hFont);
-            s_hFont = NULL;
+        for (size_t previous = 0; previous < i && error.empty(); previous++) {
+            if (SameShortcut(shortcuts[i], shortcuts[previous])) {
+                error = std::wstring(ActionNames[i]) + L" conflicts with " + ActionNames[previous] + L".";
+            }
         }
-        s_hDlgWnd = NULL;
-        s_hList = NULL;
-        return 0;
     }
-
-    return DefWindowProc(hWnd, uMsg, wParam, lParam);
+    SetDlgItemText(dialog, IDC_SHORTCUT_STATUS, error.c_str());
+    EnableWindow(GetDlgItem(dialog, IDOK), error.empty());
+    return error.empty();
 }
 
-void ShowIgnoredAppsDialog(HWND hParent)
+void FillShortcutChoices(HWND dialog)
 {
-    if (s_hDlgWnd != NULL)
-    {
-        SetForegroundWindow(s_hDlgWnd);
-        return;
+    struct ModifierChoice { const WCHAR* name; UINT bits; };
+    const ModifierChoice choices[] = {
+        {L"None", 0}, {L"Ctrl", MOD_CONTROL}, {L"Shift", MOD_SHIFT}, {L"Alt", MOD_ALT},
+        {L"Ctrl+Shift", MOD_CONTROL | MOD_SHIFT}, {L"Ctrl+Alt", MOD_CONTROL | MOD_ALT},
+        {L"Alt+Shift", MOD_ALT | MOD_SHIFT}, {L"Ctrl+Alt+Shift", MOD_CONTROL | MOD_ALT | MOD_SHIFT},
+    };
+    for (size_t i = 0; i < ShortcutCount; i++) {
+        for (const auto& choice : choices)
+            AddChoice(dialog, ModifierControls[i], choice.name, choice.bits);
+        AddChoice(dialog, KeyControls[i], L"Disabled", 0);
+        AddChoice(dialog, KeyControls[i], L"CapsLock", VK_CAPITAL);
+        AddChoice(dialog, KeyControls[i], L"Scroll Lock", VK_SCROLL);
+        AddChoice(dialog, KeyControls[i], L"Insert", VK_INSERT);
+        for (UINT key = VK_F1; key <= VK_F24; key++) {
+            WCHAR name[5];
+            swprintf_s(name, L"F%u", key - VK_F1 + 1);
+            AddChoice(dialog, KeyControls[i], name, key);
+        }
+        for (UINT key = 'A'; key <= 'Z'; key++) {
+            const WCHAR name[] = {(WCHAR)key, 0};
+            AddChoice(dialog, KeyControls[i], name, key);
+        }
+        for (UINT key = '0'; key <= '9'; key++) {
+            const WCHAR name[] = {(WCHAR)key, 0};
+            AddChoice(dialog, KeyControls[i], name, key);
+        }
+    }
+}
+
+void FillTargets(HWND dialog, DialogContext& context)
+{
+    for (size_t side = 0; side < context.targets.size(); side++) {
+        int control = TargetControls[side];
+        auto& targets = context.targets[side];
+        const auto& configured = context.data.options.altShiftLayouts[side];
+        AddChoice(dialog, control, side == 0 ? L"First in cycle" : L"Second in cycle", 0);
+        AddChoice(dialog, control, L"Disabled in Recaps", 1);
+        targets = {L"", DisabledLayoutShortcut};
+        for (const auto& layout : context.data.layouts) {
+            AddChoice(dialog, control, layout.name.c_str(), (UINT)targets.size());
+            targets.push_back(layout.id);
+        }
+        auto selected = std::find(targets.begin(), targets.end(), configured);
+        UINT index = (UINT)(selected - targets.begin());
+        if (selected == targets.end()) {
+            const auto unavailable = std::wstring(L"Unavailable (") + configured + L")";
+            AddChoice(dialog, control, unavailable.c_str(), index);
+            targets.push_back(configured);
+        }
+        SelectChoice(dialog, control, index);
+    }
+}
+
+void ShowLayoutSelection(HWND dialog, const SettingsDialogData& data)
+{
+    LRESULT index = SendDlgItemMessage(dialog, IDC_LAYOUTS, LB_GETCURSEL, 0, 0);
+    bool selected = index >= 0 && (size_t)index < data.layouts.size();
+    EnableWindow(GetDlgItem(dialog, IDC_LAYOUT_UP), selected && index > 0);
+    EnableWindow(GetDlgItem(dialog, IDC_LAYOUT_DOWN), selected && (size_t)index + 1 < data.layouts.size());
+    EnableWindow(GetDlgItem(dialog, IDC_LAYOUT_ENABLED), selected);
+    CheckDlgButton(dialog, IDC_LAYOUT_ENABLED,
+        selected && data.layouts[index].enabled ? BST_CHECKED : BST_UNCHECKED);
+}
+
+void ShowLayouts(HWND dialog, const SettingsDialogData& data, LRESULT selected)
+{
+    SendDlgItemMessage(dialog, IDC_LAYOUTS, LB_RESETCONTENT, 0, 0);
+    for (const auto& layout : data.layouts) {
+        const auto label = std::wstring(layout.enabled ? L"" : L"[Excluded] ") + layout.name;
+        SendDlgItemMessage(dialog, IDC_LAYOUTS, LB_ADDSTRING, 0, (LPARAM)label.c_str());
+    }
+    SendDlgItemMessage(dialog, IDC_LAYOUTS, LB_SETCURSEL, selected, 0);
+    ShowLayoutSelection(dialog, data);
+}
+
+bool CanIgnore(const SettingsDialogData& data, const std::wstring& name)
+{
+    return !name.empty() && data.ignoredApps.size() < data.maxIgnoredApps &&
+        std::none_of(data.ignoredApps.begin(), data.ignoredApps.end(), [&](const std::wstring& app) {
+            return _wcsicmp(app.c_str(), name.c_str()) == 0;
+        });
+}
+
+void ShowIgnored(HWND dialog, const SettingsDialogData& data, LRESULT selected)
+{
+    SendDlgItemMessage(dialog, IDC_IGNORED, LB_RESETCONTENT, 0, 0);
+    for (const auto& app : data.ignoredApps)
+        SendDlgItemMessage(dialog, IDC_IGNORED, LB_ADDSTRING, 0, (LPARAM)app.c_str());
+    SendDlgItemMessage(dialog, IDC_IGNORED, LB_SETCURSEL, selected, 0);
+    EnableWindow(GetDlgItem(dialog, IDC_IGNORE_REMOVE), selected >= 0 && (size_t)selected < data.ignoredApps.size());
+    EnableWindow(GetDlgItem(dialog, IDC_IGNORE_ADD), data.ignoredApps.size() < data.maxIgnoredApps);
+    EnableWindow(GetDlgItem(dialog, IDC_IGNORE_ACTIVE), CanIgnore(data, data.activeApp));
+}
+
+void AddIgnored(HWND dialog, SettingsDialogData& data, const std::wstring& name)
+{
+    if (CanIgnore(data, name)) {
+        data.ignoredApps.push_back(name);
+        ShowIgnored(dialog, data, data.ignoredApps.size() - 1);
+    }
+}
+
+void BrowseForIgnoredApp(HWND dialog, SettingsDialogData& data)
+{
+    WCHAR path[MAX_PATH] = L"";
+    OPENFILENAME picker = {sizeof(picker)};
+    picker.hwndOwner = dialog;
+    picker.lpstrFilter = L"Applications (*.exe)\0*.exe\0\0";
+    picker.lpstrFile = path;
+    picker.nMaxFile = _countof(path);
+    picker.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (GetOpenFileName(&picker)) {
+        const WCHAR* separator = wcsrchr(path, L'\\');
+        AddIgnored(dialog, data, separator ? separator + 1 : path);
+    }
+}
+
+INT_PTR CALLBACK SettingsProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam)
+{
+    if (message == WM_INITDIALOG) {
+        auto& context = *(DialogContext*)lParam;
+        SetWindowLongPtr(dialog, DWLP_USER, lParam);
+        FillShortcutChoices(dialog);
+        ShowShortcuts(dialog, context.data.options.shortcuts);
+        std::array<Shortcut, ShortcutCount> shortcuts;
+        ReadShortcuts(dialog, shortcuts);
+        ShowLayouts(dialog, context.data, 0);
+        FillTargets(dialog, context);
+        ShowIgnored(dialog, context.data, 0);
+        CheckDlgButton(dialog, IDC_CONVERT_SELECTION, context.data.options.convertSelection ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(dialog, IDC_CORRECT_WORD, context.data.options.correctLastWord ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(dialog, IDC_CARET, context.data.options.caretIndicator ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(dialog, IDC_SOUND, context.data.options.soundFeedback ? BST_CHECKED : BST_UNCHECKED);
+        return TRUE;
+    }
+    if (message != WM_COMMAND)
+        return FALSE;
+
+    auto* context = (DialogContext*)GetWindowLongPtr(dialog, DWLP_USER);
+    if (context == nullptr)
+        return FALSE;
+    auto& data = context->data;
+    const int control = LOWORD(wParam);
+    if (HIWORD(wParam) == CBN_SELCHANGE &&
+        ((control >= IDC_SWITCH_KEY && control <= IDC_CASE_KEY) ||
+         (control >= IDC_SWITCH_MODIFIERS && control <= IDC_CASE_MODIFIERS))) {
+        std::array<Shortcut, ShortcutCount> shortcuts;
+        ReadShortcuts(dialog, shortcuts);
+        return TRUE;
     }
 
-    HINSTANCE hInst = GetModuleHandle(NULL);
-    WNDCLASSEX wc = {0};
-    wc.cbSize = sizeof(wc);
-    wc.lpfnWndProc = DlgWndProc;
-    wc.hInstance = hInst;
-    wc.lpszClassName = DLG_CLASS;
-    wc.hCursor = LoadCursor(NULL, IDC_ARROW);
-    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
-    RegisterClassEx(&wc);
-
-    HMODULE hUser32 = GetModuleHandle(L"user32.dll");
-    UINT dpi = 96;
-    if (hUser32)
-    {
-        typedef UINT (WINAPI *GetDpiForWindowFn)(HWND);
-        GetDpiForWindowFn pGetDpiForWindow = (GetDpiForWindowFn)GetProcAddress(hUser32, "GetDpiForWindow");
-        if (pGetDpiForWindow && hParent)
-            dpi = pGetDpiForWindow(hParent);
+    LRESULT layoutIndex = SendDlgItemMessage(dialog, IDC_LAYOUTS, LB_GETCURSEL, 0, 0);
+    LRESULT ignoredIndex = SendDlgItemMessage(dialog, IDC_IGNORED, LB_GETCURSEL, 0, 0);
+    switch (control) {
+    case IDC_SHORTCUT_DEFAULTS: {
+        ShowShortcuts(dialog, DefaultShortcuts);
+        for (int target : TargetControls)
+            SelectChoice(dialog, target, 0);
+        std::array<Shortcut, ShortcutCount> shortcuts;
+        ReadShortcuts(dialog, shortcuts);
+        return TRUE;
     }
+    case IDC_LAYOUTS:
+        ShowLayoutSelection(dialog, data);
+        return TRUE;
+    case IDC_LAYOUT_UP:
+    case IDC_LAYOUT_DOWN: {
+        LRESULT destination = layoutIndex + (control == IDC_LAYOUT_UP ? -1 : 1);
+        if (layoutIndex >= 0 && (size_t)layoutIndex < data.layouts.size() &&
+            destination >= 0 && (size_t)destination < data.layouts.size()) {
+            std::swap(data.layouts[layoutIndex], data.layouts[destination]);
+            ShowLayouts(dialog, data, destination);
+        }
+        return TRUE;
+    }
+    case IDC_LAYOUT_ENABLED:
+        if (layoutIndex >= 0 && (size_t)layoutIndex < data.layouts.size()) {
+            data.layouts[layoutIndex].enabled = IsDlgButtonChecked(dialog, control) == BST_CHECKED;
+            ShowLayouts(dialog, data, layoutIndex);
+        }
+        return TRUE;
+    case IDC_IGNORED:
+        EnableWindow(GetDlgItem(dialog, IDC_IGNORE_REMOVE), ignoredIndex >= 0);
+        return TRUE;
+    case IDC_IGNORE_ADD:
+        BrowseForIgnoredApp(dialog, data);
+        return TRUE;
+    case IDC_IGNORE_ACTIVE:
+        AddIgnored(dialog, data, data.activeApp);
+        return TRUE;
+    case IDC_IGNORE_REMOVE:
+        if (ignoredIndex >= 0 && (size_t)ignoredIndex < data.ignoredApps.size()) {
+            data.ignoredApps.erase(data.ignoredApps.begin() + ignoredIndex);
+            ShowIgnored(dialog, data, (std::min)(ignoredIndex, (LRESULT)data.ignoredApps.size() - 1));
+        }
+        return TRUE;
+    case IDOK:
+        if (!ReadShortcuts(dialog, data.options.shortcuts))
+            return TRUE;
+        for (size_t side = 0; side < context->targets.size(); side++)
+            data.options.altShiftLayouts[side] = context->targets[side][GetChoice(dialog, TargetControls[side])];
+        data.options.convertSelection = IsDlgButtonChecked(dialog, IDC_CONVERT_SELECTION) == BST_CHECKED;
+        data.options.correctLastWord = IsDlgButtonChecked(dialog, IDC_CORRECT_WORD) == BST_CHECKED;
+        data.options.caretIndicator = IsDlgButtonChecked(dialog, IDC_CARET) == BST_CHECKED;
+        data.options.soundFeedback = IsDlgButtonChecked(dialog, IDC_SOUND) == BST_CHECKED;
+        EndDialog(dialog, IDOK);
+        return TRUE;
+    case IDCANCEL:
+        EndDialog(dialog, IDCANCEL);
+        return TRUE;
+    }
+    return FALSE;
+}
+} // namespace
 
-    int width = MulDiv(380, dpi, 96);
-    int height = MulDiv(340, dpi, 96);
-
-    int posX = (GetSystemMetrics(SM_CXSCREEN) - width) / 2;
-    int posY = (GetSystemMetrics(SM_CYSCREEN) - height) / 2;
-
-    s_hDlgWnd = CreateWindowEx(
-        WS_EX_DLGMODALFRAME | WS_EX_TOPMOST,
-        DLG_CLASS, L"Ignored Applications - Recaps",
-        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-        posX, posY, width, height, hParent, NULL, hInst, NULL);
-
-    if (!s_hDlgWnd)
-        return;
-
-    s_hFont = CreateFont(-(MulDiv(13, dpi, 96)), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
-        DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-
-    // Static label
-    HWND hLabel = CreateWindowEx(0, L"STATIC",
-        L"Recaps leaves CapsLock alone in these applications:",
-        WS_CHILD | WS_VISIBLE | SS_LEFT,
-        MulDiv(14, dpi, 96), MulDiv(12, dpi, 96), MulDiv(340, dpi, 96), MulDiv(20, dpi, 96),
-        s_hDlgWnd, NULL, hInst, NULL);
-    SendMessage(hLabel, WM_SETFONT, (WPARAM)s_hFont, TRUE);
-
-    // ListBox
-    s_hList = CreateWindowEx(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
-        WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_SORT,
-        MulDiv(14, dpi, 96), MulDiv(36, dpi, 96), MulDiv(340, dpi, 96), MulDiv(210, dpi, 96),
-        s_hDlgWnd, (HMENU)IDC_LIST_APPS, hInst, NULL);
-    SendMessage(s_hList, WM_SETFONT, (WPARAM)s_hFont, TRUE);
-
-    // Buttons
-    HWND hBtnAdd = CreateWindowEx(0, L"BUTTON", L"Add...",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        MulDiv(14, dpi, 96), MulDiv(258, dpi, 96), MulDiv(90, dpi, 96), MulDiv(28, dpi, 96),
-        s_hDlgWnd, (HMENU)IDC_BTN_ADD, hInst, NULL);
-    SendMessage(hBtnAdd, WM_SETFONT, (WPARAM)s_hFont, TRUE);
-
-    HWND hBtnRemove = CreateWindowEx(0, L"BUTTON", L"Remove",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        MulDiv(112, dpi, 96), MulDiv(258, dpi, 96), MulDiv(90, dpi, 96), MulDiv(28, dpi, 96),
-        s_hDlgWnd, (HMENU)IDC_BTN_REMOVE, hInst, NULL);
-    SendMessage(hBtnRemove, WM_SETFONT, (WPARAM)s_hFont, TRUE);
-
-    HWND hBtnClose = CreateWindowEx(0, L"BUTTON", L"Close",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | BS_DEFPUSHBUTTON,
-        MulDiv(264, dpi, 96), MulDiv(258, dpi, 96), MulDiv(90, dpi, 96), MulDiv(28, dpi, 96),
-        s_hDlgWnd, (HMENU)IDC_BTN_CLOSE, hInst, NULL);
-    SendMessage(hBtnClose, WM_SETFONT, (WPARAM)s_hFont, TRUE);
-
-    PopulateList(s_hList);
-    SetForegroundWindow(s_hDlgWnd);
+bool ShowSettingsDialog(HWND parent, SettingsDialogData& data)
+{
+    SettingsDialogData draft = data;
+    DialogContext context{draft, {}};
+    INT_PTR result = DialogBoxParam(GetModuleHandle(NULL), MAKEINTRESOURCE(IDD_SETTINGS),
+        parent, SettingsProc, (LPARAM)&context);
+    if (result != IDOK)
+        return false;
+    data = std::move(draft);
+    return true;
 }

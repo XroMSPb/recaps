@@ -30,11 +30,13 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "indicator.h"
 #include "settings_ui.h"
 #include "utils.h"
+#include <algorithm>
 
 #define HELP_MESSAGE \
     L"Recaps allows you to quickly switch the current\r\n"\
     L"language using the Capslock key.\r\n"\
     L"\r\n"\
+    L"Default shortcuts\r\n"\
     L"Capslock changes the current keyboard language.\r\n"\
     L"Ctrl-Capslock fixes text you typed in the wrong language.\r\n"\
     L"Shift-Capslock cycles case of selected text (lower/UPPER/Title).\r\n"\
@@ -42,6 +44,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
     L"\r\n"\
     L"LeftAlt-LeftShift sets the current language to the first in list\r\n"\
     L"RightAlt-RightShift sets the current language to the second in list\r\n"\
+    L"Open Settings from the tray icon to change these shortcuts.\r\n"\
     L"\r\n"\
     L"http://www.gooli.org/blog/recaps\r\n\r\n"\
     L"Eli Golovinsky, Israel 2008\r\n"\
@@ -71,7 +74,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #define ID_AUTOSTART_ADMIN   2005
 #define ID_CARET_INDICATOR   2006
 #define ID_SOUND_FEEDBACK    2007
-#define ID_MANAGE_IGNORED    2008
+#define ID_SETTINGS          2008
 // one command per installed language, so they start clear of the rest
 #define ID_LANG              2100
 
@@ -109,6 +112,7 @@ struct KeyboardLayoutInfo {
     WCHAR klids[MAX_LAYOUTS][KL_NAMELENGTH];
     HKL   hkls[MAX_LAYOUTS];
     UINT  menuIds[MAX_LAYOUTS];
+    UINT  order[MAX_LAYOUTS];
     BOOL  inUse[MAX_LAYOUTS];
     UINT  count;
     UINT  current;
@@ -136,8 +140,10 @@ volatile LONG g_ignoreActive = 0;
 
 // Set while Recaps is paused and the hook is deliberately not installed
 BOOL g_paused = FALSE;
-BOOL g_caretIndicator = TRUE;
-BOOL g_soundFeedback = FALSE;
+bool g_settingsOpen = false;
+static bool g_swallowedKeys[256] = {};
+RecapsOptions g_options;
+std::vector<std::wstring> g_layoutOrder;
 HWINEVENTHOOK g_hWinEventHook = NULL;
 
 // The layout the tray icon is currently showing
@@ -161,12 +167,13 @@ BOOL ShowPopupMenu(HWND hWnd);
 void RefreshKeyboardLayouts(KeyboardLayoutInfo* info);
 void RefreshKeyboardLayoutsIfChanged(KeyboardLayoutInfo* info);
 void LoadConfiguration(KeyboardLayoutInfo* info);
-void SaveConfiguration(const KeyboardLayoutInfo* info);
+bool SaveConfiguration(const KeyboardLayoutInfo* info);
+static void ApplyLayoutOrder(KeyboardLayoutInfo* info);
 
 HWND RemoteGetFocus();
 HKL GetCurrentLayout();
 HKL SwitchLayout();
-void SwitchToLayoutNumber(int number);
+void SwitchToAssignedLayout(size_t side);
 void UpdateTrayIcon(BOOL force);
 void UpdateForegroundApp();
 void VerifySwitch();
@@ -542,7 +549,7 @@ LRESULT CALLBACK WindowProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
     // and lets it talk to a foreground window that may be busy.
     if ((uMsg == APPWM_SWITCH_LAYOUT || uMsg == APPWM_SWITCH_AND_CONVERT ||
             uMsg == APPWM_CYCLE_CASE || uMsg == APPWM_SWITCH_TO_NUMBER) &&
-            (g_paused || g_ignoreActive || (HWND)lParam != RemoteGetFocus())) {
+            (g_paused || g_settingsOpen || g_ignoreActive || (HWND)lParam != RemoteGetFocus())) {
         return 0;
     }
 
@@ -554,7 +561,7 @@ LRESULT CALLBACK WindowProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         RefreshKeyboardLayoutsIfChanged(&g_keyboardInfo);
         HKL from = GetCurrentLayout();
         HKL to = SwitchLayout();
-        if (to != NULL && from != to) {
+        if (g_options.convertSelection && to != NULL && from != to) {
             StartConvertIfSelected((HWND)lParam, from, to);
         }
         return 0;
@@ -571,7 +578,7 @@ LRESULT CALLBACK WindowProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 
     case APPWM_SWITCH_TO_NUMBER:
         RefreshKeyboardLayoutsIfChanged(&g_keyboardInfo);
-        SwitchToLayoutNumber((int)wParam);
+        SwitchToAssignedLayout(wParam);
         return 0;
 
     case WM_TIMER:
@@ -620,7 +627,7 @@ LRESULT CALLBACK WindowProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 int OnTrayIcon(HWND hWnd, WPARAM wParam, LPARAM lParam) {
     UNREFERENCED_PARAMETER(wParam);
 
-    if (g_modalShown == TRUE) {
+    if (g_modalShown || g_settingsOpen) {
         return 0;
     }
 
@@ -640,6 +647,81 @@ int OnTrayIcon(HWND hWnd, WPARAM wParam, LPARAM lParam) {
 
 ///////////////////////////////////////////////////////////////////////////////
 // Handles user commands from the menu
+static bool SaveIgnoredApps(const std::vector<std::wstring>& apps) {
+    HKEY key;
+    if (RegCreateKeyEx(HKEY_CURRENT_USER, IGNORED_KEY, 0, NULL, 0, KEY_WRITE,
+            NULL, &key, NULL) != ERROR_SUCCESS) {
+        return false;
+    }
+
+    bool saved = true;
+    for (UINT i = 0; i < g_ignoredCount; i++) {
+        if (std::none_of(apps.begin(), apps.end(), [i](const std::wstring& app) {
+                return _wcsicmp(app.c_str(), g_ignored[i]) == 0;
+            })) {
+            LONG result = RegDeleteValue(key, g_ignored[i]);
+            saved &= result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND;
+        }
+    }
+    const DWORD one = 1;
+    for (const auto& app : apps) {
+        if (!IsAppIgnored(app.c_str())) {
+            saved &= RegSetValueEx(key, app.c_str(), 0, REG_DWORD, (const BYTE*)&one,
+                sizeof(one)) == ERROR_SUCCESS;
+        }
+    }
+    RegCloseKey(key);
+    LoadIgnoredApps();
+    UpdateForegroundApp();
+    return saved;
+}
+
+static void ConfigureRecaps(HWND owner) {
+    RefreshKeyboardLayoutsIfChanged(&g_keyboardInfo);
+    SettingsDialogData settings{g_options, {}, {}, g_menuApp, MAX_IGNORED};
+    for (UINT i = 0; i < g_keyboardInfo.count; i++) {
+        UINT index = g_keyboardInfo.order[i];
+        settings.layouts.push_back({g_keyboardInfo.klids[index], g_keyboardInfo.names[index],
+            g_keyboardInfo.inUse[index] != FALSE});
+    }
+    for (UINT i = 0; i < g_ignoredCount; i++) {
+        settings.ignoredApps.emplace_back(g_ignored[i]);
+    }
+
+    g_settingsOpen = true;
+    ResetKeyboardShortcuts();
+    bool confirmed = ShowSettingsDialog(owner, settings);
+    g_settingsOpen = false;
+    if (!confirmed) {
+        return;
+    }
+
+    g_options = std::move(settings.options);
+    const auto previousOrder = std::move(g_layoutOrder);
+    g_layoutOrder.clear();
+    for (const auto& layout : settings.layouts) {
+        g_layoutOrder.push_back(layout.id);
+        for (UINT i = 0; i < g_keyboardInfo.count; i++) {
+            if (layout.id == g_keyboardInfo.klids[i]) {
+                g_keyboardInfo.inUse[i] = layout.enabled;
+                break;
+            }
+        }
+    }
+    // Keep entries for layouts temporarily removed from Windows.
+    for (const auto& id : previousOrder) {
+        if (g_layoutOrder.size() < MAX_LAYOUTS &&
+                std::find(g_layoutOrder.begin(), g_layoutOrder.end(), id) == g_layoutOrder.end()) {
+            g_layoutOrder.push_back(id);
+        }
+    }
+    ApplyLayoutOrder(&g_keyboardInfo);
+    bool saved = SaveConfiguration(&g_keyboardInfo);
+    if (!SaveIgnoredApps(settings.ignoredApps) || !saved) {
+        ShowError(L"Recaps could not save all settings.");
+    }
+}
+
 int OnCommand(HWND hWnd, WORD wID, HWND hCtl) {
     UNREFERENCED_PARAMETER(hCtl);
 
@@ -651,11 +733,11 @@ int OnCommand(HWND hWnd, WORD wID, HWND hCtl) {
     } else if (wID == ID_PAUSE) {
         SetPaused(!g_paused);
     } else if (wID == ID_CARET_INDICATOR) {
-        g_caretIndicator = !g_caretIndicator;
+        g_options.caretIndicator = !g_options.caretIndicator;
         SaveConfiguration(&g_keyboardInfo);
     } else if (wID == ID_SOUND_FEEDBACK) {
-        g_soundFeedback = !g_soundFeedback;
-        if (g_soundFeedback) {
+        g_options.soundFeedback = !g_options.soundFeedback;
+        if (g_options.soundFeedback) {
             PlaySwitchSound();
         }
         SaveConfiguration(&g_keyboardInfo);
@@ -673,8 +755,8 @@ int OnCommand(HWND hWnd, WORD wID, HWND hCtl) {
             ToggleIgnoredApp(g_menuApp);
             UpdateForegroundApp();
         }
-    } else if (wID == ID_MANAGE_IGNORED) {
-        ShowIgnoredAppsDialog(hWnd);
+    } else if (wID == ID_SETTINGS) {
+        ConfigureRecaps(hWnd);
     } else {
         for (UINT i = 0; i < g_keyboardInfo.count; i++) {
             if (g_keyboardInfo.menuIds[i] == wID) {
@@ -702,9 +784,9 @@ BOOL ShowPopupMenu(HWND hWnd) {
 
     InsertMenu(hPop, i++, MF_BYPOSITION | MF_STRING | (g_paused ? MF_CHECKED : 0),
         ID_PAUSE, L"Paused");
-    InsertMenu(hPop, i++, MF_BYPOSITION | MF_STRING | (g_caretIndicator ? MF_CHECKED : 0),
+    InsertMenu(hPop, i++, MF_BYPOSITION | MF_STRING | (g_options.caretIndicator ? MF_CHECKED : 0),
         ID_CARET_INDICATOR, L"Show Indicator at Caret");
-    InsertMenu(hPop, i++, MF_BYPOSITION | MF_STRING | (g_soundFeedback ? MF_CHECKED : 0),
+    InsertMenu(hPop, i++, MF_BYPOSITION | MF_STRING | (g_options.soundFeedback ? MF_CHECKED : 0),
         ID_SOUND_FEEDBACK, L"Sound on Switch");
 
     InsertMenu(hPop, i++, MF_SEPARATOR, 0, NULL);
@@ -726,12 +808,13 @@ BOOL ShowPopupMenu(HWND hWnd) {
             ID_IGNORE_APP, caption);
     }
     InsertMenu(hPop, i++, MF_BYPOSITION | MF_STRING,
-        ID_MANAGE_IGNORED, L"Ignored Applications...");
+        ID_SETTINGS, L"Settings...");
 
     InsertMenu(hPop, i++, MF_SEPARATOR, 0, NULL);
 
     // Add items for the languages
-    for (UINT layout = 0; layout < g_keyboardInfo.count; layout++) {
+    for (UINT iLayout = 0; iLayout < g_keyboardInfo.count; iLayout++) {
+        UINT layout = g_keyboardInfo.order[iLayout];
         UINT flags = MF_BYPOSITION | MF_STRING;
         if (g_keyboardInfo.inUse[layout]) {
             flags |= MF_CHECKED;
@@ -907,6 +990,7 @@ void RefreshKeyboardLayouts(KeyboardLayoutInfo* info) {
 
     BuildLayoutNames(info);
     LoadConfiguration(info);
+    ApplyLayoutOrder(info);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -926,7 +1010,44 @@ void RefreshKeyboardLayoutsIfChanged(KeyboardLayoutInfo* info) {
 }
 
 ///////////////////////////////////////////////////////////////////////////////
-// Load currently active keyboard layouts from the registry
+// Apply saved priorities, appending newly installed layouts in Windows order.
+static void ApplyLayoutOrder(KeyboardLayoutInfo* info) {
+    bool added[MAX_LAYOUTS] = {};
+    UINT next = 0;
+    for (const auto& id : g_layoutOrder) {
+        for (UINT i = 0; i < info->count; i++) {
+            if (!added[i] && id == info->klids[i]) {
+                info->order[next++] = i;
+                added[i] = true;
+                break;
+            }
+        }
+    }
+    for (UINT i = 0; i < info->count; i++) {
+        if (!added[i]) {
+            info->order[next++] = i;
+        }
+    }
+}
+
+static DWORD ReadSettingDword(HKEY key, const WCHAR* name, DWORD fallback) {
+    DWORD data = 0;
+    DWORD size = sizeof(data);
+    return RegGetValue(key, NULL, name, RRF_RT_REG_DWORD, NULL, &data, &size) == ERROR_SUCCESS
+        ? data : fallback;
+}
+
+static std::wstring ReadSettingString(HKEY key, const WCHAR* name) {
+    WCHAR value[MAX_LAYOUTS * KL_NAMELENGTH] = {};
+    DWORD size = sizeof(value);
+    return RegGetValue(key, NULL, name, RRF_RT_REG_SZ, NULL, value, &size) == ERROR_SUCCESS
+        ? value : L"";
+}
+
+constexpr const WCHAR* ShortcutValueNames[] = {L"SwitchShortcut", L"CorrectShortcut", L"CaseShortcut"};
+constexpr const WCHAR* TargetValueNames[] = {L"LeftAltShiftLayout", L"RightAltShiftLayout"};
+
+// Load currently active keyboard layouts and other options from the registry.
 void LoadConfiguration(KeyboardLayoutInfo* info) {
     HKEY hkey;
     if (RegOpenKeyEx(HKEY_CURRENT_USER, CONFIG_KEY, 0, KEY_READ, &hkey) != ERROR_SUCCESS) {
@@ -954,17 +1075,34 @@ void LoadConfiguration(KeyboardLayoutInfo* info) {
         }
     }
 
-    // Load indicator and sound settings
-    DWORD val = 1;
-    DWORD type = 0;
-    DWORD len = sizeof(val);
-    if (RegQueryValueEx(hkey, L"CaretIndicator", 0, &type, (BYTE*)&val, &len) == ERROR_SUCCESS && type == REG_DWORD) {
-        g_caretIndicator = (val != 0);
+    g_options.caretIndicator = ReadSettingDword(hkey, L"CaretIndicator", 1) != 0;
+    g_options.soundFeedback = ReadSettingDword(hkey, L"SoundFeedback", 0) != 0;
+    g_options.convertSelection = ReadSettingDword(hkey, L"ConvertSelectionOnSwitch", 1) != 0;
+    g_options.correctLastWord = ReadSettingDword(hkey, L"CorrectLastWord", 0) != 0;
+
+    auto shortcuts = DefaultShortcuts;
+    bool valid = true;
+    for (size_t i = 0; i < shortcuts.size(); i++) {
+        DWORD encoded = ReadSettingDword(hkey, ShortcutValueNames[i],
+            DefaultShortcuts[i].key | (DefaultShortcuts[i].modifiers << 8));
+        shortcuts[i] = {encoded & 0xFF, encoded >> 8};
+        valid &= IsSupportedShortcut(shortcuts[i]);
+        for (size_t j = 0; j < i; j++) {
+            valid &= !SameShortcut(shortcuts[j], shortcuts[i]);
+        }
     }
-    val = 0;
-    len = sizeof(val);
-    if (RegQueryValueEx(hkey, L"SoundFeedback", 0, &type, (BYTE*)&val, &len) == ERROR_SUCCESS && type == REG_DWORD) {
-        g_soundFeedback = (val != 0);
+    g_options.shortcuts = valid ? shortcuts : DefaultShortcuts;
+    for (size_t side = 0; side < g_options.altShiftLayouts.size(); side++) {
+        g_options.altShiftLayouts[side] = ReadSettingString(hkey, TargetValueNames[side]);
+    }
+    std::wstring order = ReadSettingString(hkey, L"LayoutOrder");
+    g_layoutOrder.clear();
+    WCHAR* context = NULL;
+    for (const WCHAR* part = wcstok_s(order.data(), L" ", &context); part != NULL;
+            part = wcstok_s(NULL, L" ", &context)) {
+        if (wcslen(part) == KL_NAMELENGTH - 1 && g_layoutOrder.size() < MAX_LAYOUTS) {
+            g_layoutOrder.emplace_back(part);
+        }
     }
 
     RegCloseKey(hkey);
@@ -972,28 +1110,52 @@ void LoadConfiguration(KeyboardLayoutInfo* info) {
 
 ///////////////////////////////////////////////////////////////////////////////
 // Saves currently active keyboard layouts to the registry
-void SaveConfiguration(const KeyboardLayoutInfo* info) {
+bool SaveConfiguration(const KeyboardLayoutInfo* info) {
     HKEY hkey;
     if (RegCreateKeyEx(HKEY_CURRENT_USER, CONFIG_KEY, 0, NULL, 0, KEY_WRITE, NULL, &hkey, NULL) != ERROR_SUCCESS) {
-        return;
+        return false;
     }
 
-    // Save indicator and sound settings
-    DWORD ciVal = g_caretIndicator ? 1 : 0;
-    RegSetValueEx(hkey, L"CaretIndicator", 0, REG_DWORD, (const BYTE*)&ciVal, sizeof(DWORD));
-    DWORD sfVal = g_soundFeedback ? 1 : 0;
-    RegSetValueEx(hkey, L"SoundFeedback", 0, REG_DWORD, (const BYTE*)&sfVal, sizeof(DWORD));
+    bool saved = true;
+    auto writeDword = [&](const WCHAR* name, DWORD value) {
+        saved &= RegSetValueEx(hkey, name, 0, REG_DWORD, (const BYTE*)&value,
+            sizeof(value)) == ERROR_SUCCESS;
+    };
+    auto writeString = [&](const WCHAR* name, const std::wstring& value) {
+        saved &= RegSetValueEx(hkey, name, 0, REG_SZ, (const BYTE*)value.c_str(),
+            (DWORD)((value.size() + 1) * sizeof(WCHAR))) == ERROR_SUCCESS;
+    };
+
+    writeDword(L"CaretIndicator", g_options.caretIndicator);
+    writeDword(L"SoundFeedback", g_options.soundFeedback);
+    writeDword(L"ConvertSelectionOnSwitch", g_options.convertSelection);
+    writeDword(L"CorrectLastWord", g_options.correctLastWord);
+    for (size_t i = 0; i < g_options.shortcuts.size(); i++) {
+        const auto& shortcut = g_options.shortcuts[i];
+        writeDword(ShortcutValueNames[i], shortcut.key | (shortcut.modifiers << 8));
+    }
+    for (size_t side = 0; side < g_options.altShiftLayouts.size(); side++) {
+        writeString(TargetValueNames[side], g_options.altShiftLayouts[side]);
+    }
+    std::wstring order;
+    for (const auto& id : g_layoutOrder) {
+        if (!order.empty()) {
+            order += L' ';
+        }
+        order += id;
+    }
+    writeString(L"LayoutOrder", order);
 
     // Save current isUse value for each language
     for (UINT i = 0; i < info->count; i++) {
         if (info->klids[i][0] == L'\0') {
             continue;
         }
-        DWORD data = info->inUse[i] ? 1 : 0;
-        RegSetValueEx(hkey, info->klids[i], 0, REG_DWORD, (CONST BYTE*)(&data), sizeof(DWORD));
+        writeDword(info->klids[i], info->inUse[i] ? 1 : 0);
     }
 
     RegCloseKey(hkey);
+    return saved;
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -1164,10 +1326,10 @@ HKL ChangeInputLanguage(UINT newLanguage) {
     // and look in a moment at whether any of that was listened to
     SetTimer(g_hMessageWindow, IDT_SWITCH_VERIFY, SWITCH_VERIFY_DELAY, NULL);
 
-    if (g_soundFeedback) {
+    if (g_options.soundFeedback) {
         PlaySwitchSound();
     }
-    if (g_caretIndicator) {
+    if (g_options.caretIndicator) {
         LANGID language = LOWORD((ULONG_PTR)hkl);
         LCID locale = MAKELCID(language, SORT_DEFAULT);
         WCHAR abbreviation[16];
@@ -1245,51 +1407,47 @@ HKL SwitchLayout() {
     // Find the current keyboard layout's index
     UINT currentLanguageIndex = g_keyboardInfo.count - 1;
     for (UINT i = 0; i < g_keyboardInfo.count; i++) {
-        if (g_keyboardInfo.hkls[i] == currentLayout) {
+        if (g_keyboardInfo.hkls[g_keyboardInfo.order[i]] == currentLayout) {
             currentLanguageIndex = i;
             break;
         }
     }
 
     // Find the next active layout
-    BOOL found = FALSE;
-    UINT newLanguage = currentLanguageIndex;
-    for (UINT i = 0; i < g_keyboardInfo.count; i++) {
-        newLanguage = (newLanguage + 1) % g_keyboardInfo.count;
+    for (UINT offset = 1; offset <= g_keyboardInfo.count; offset++) {
+        UINT position = (currentLanguageIndex + offset) % g_keyboardInfo.count;
+        UINT newLanguage = g_keyboardInfo.order[position];
         if (g_keyboardInfo.inUse[newLanguage]) {
-            found = TRUE;
-            break;
+            return g_keyboardInfo.hkls[newLanguage] == currentLayout
+                ? currentLayout : ChangeInputLanguage(newLanguage);
         }
     }
-
-    if (!found) {
-        return NULL;
-    }
-    return g_keyboardInfo.hkls[newLanguage] == currentLayout
-        ? currentLayout : ChangeInputLanguage(newLanguage);
+    return NULL;
 }
 
 ///////////////////////////////////////////////////////////////////////////////
-// Switch to active layout with desired number if it is not selected yet.
-void SwitchToLayoutNumber(int number) {
-    HKL currentLayout = GetCurrentLayout();
-    BOOL found = FALSE;
-    UINT languageIndex = 0;
-    for (UINT i = 0; i < g_keyboardInfo.count; i++) {
-        if (!g_keyboardInfo.inUse[i]) {
-            continue;
-        }
-        if (number-- == 0) {
-            if (g_keyboardInfo.hkls[i] != currentLayout) {
-                found = TRUE;
-                languageIndex = i;
-            }
-            break;
-        }
+// An explicit shortcut can target an installed layout outside the cycle.
+void SwitchToAssignedLayout(size_t side) {
+    if (side >= g_options.altShiftLayouts.size()) {
+        return;
     }
-
-    if (found) {
-        ChangeInputLanguage(languageIndex);
+    const auto& target = g_options.altShiftLayouts[side];
+    if (target == DisabledLayoutShortcut) {
+        return;
+    }
+    HKL currentLayout = GetCurrentLayout();
+    size_t number = side;
+    for (UINT i = 0; i < g_keyboardInfo.count; i++) {
+        UINT index = g_keyboardInfo.order[i];
+        bool matches = target.empty()
+            ? g_keyboardInfo.inUse[index] && number-- == 0
+            : target == g_keyboardInfo.klids[index];
+        if (matches) {
+            if (g_keyboardInfo.hkls[index] != currentLayout) {
+                ChangeInputLanguage(index);
+            }
+            return;
+        }
     }
 }
 
@@ -1300,6 +1458,7 @@ struct ConvertParams {
     HKL source;
     HKL target;
     bool selectionOnly;
+    bool correctLastWord;
 };
 
 static void ConvertThread(void* param) {
@@ -1312,7 +1471,7 @@ static void ConvertThread(void* param) {
     if (params.selectionOnly) {
         ConvertOnlySelectedText(params.focus, params.source, params.target);
     } else {
-        ConvertSelectedTextInActiveWindow(params.focus, params.source, params.target);
+        ConvertSelectedTextInActiveWindow(params.focus, params.source, params.target, params.correctLastWord);
     }
 
     if (SUCCEEDED(comInitialized)) {
@@ -1330,7 +1489,7 @@ static void StartConversion(HWND focus, HKL source, HKL target, bool selectionOn
     if (source != NULL && target != NULL) {
         ConvertParams* params = (ConvertParams*)malloc(sizeof(ConvertParams));
         if (params != NULL) {
-            *params = {focus, source, target, selectionOnly};
+            *params = {focus, source, target, selectionOnly, g_options.correctLastWord};
             if (_beginthread(ConvertThread, 0, params) != (uintptr_t)(-1)) {
                 return;
             }
@@ -1380,6 +1539,7 @@ BOOL InstallHook() {
     }
 
     ResetKeyboardShortcuts();
+    memset(g_swallowedKeys, 0, sizeof(g_swallowedKeys));
     g_hHook = SetWindowsHookEx(WH_KEYBOARD_LL, LowLevelHookProc, GetModuleHandle(NULL), 0);
     if (g_hHook == NULL) {
         PrintDebugString("SetWindowsHookEx failed with error %lu", GetLastError());
@@ -1457,19 +1617,16 @@ static bool g_altShiftInterrupted = false;
 static int g_altShiftLayout = -1;
 static HWND g_altShiftFocus = NULL;
 
-enum class CapsPress { Up, Forwarded, Swallowed };
-static CapsPress g_capsPress = CapsPress::Up;
-static UINT g_pendingCapsAction = 0;
-static HWND g_pendingCapsFocus = NULL;
+static UINT g_pendingShortcutAction = 0;
+static HWND g_pendingShortcutFocus = NULL;
 
 static void ResetKeyboardShortcuts() {
     g_altShiftKeys = 0;
     g_altShiftInterrupted = false;
     g_altShiftLayout = -1;
     g_altShiftFocus = NULL;
-    g_pendingCapsAction = 0;
-    g_pendingCapsFocus = NULL;
-    g_capsPress = IsKeyDown(VK_CAPITAL) ? CapsPress::Forwarded : CapsPress::Up;
+    g_pendingShortcutAction = 0;
+    g_pendingShortcutFocus = NULL;
 }
 
 static unsigned GetAltShiftKey(DWORD vk) {
@@ -1513,6 +1670,7 @@ static void TrackAltShift(DWORD vk, bool down) {
         g_altShiftKeys &= ~key;
         if (g_altShiftKeys == 0) {
             if (!g_altShiftInterrupted && g_altShiftLayout != -1 && g_altShiftFocus != NULL &&
+                    g_options.altShiftLayouts[g_altShiftLayout] != DisabledLayoutShortcut &&
                     !g_ignoreActive && !IsModifierDownExcept(vk)) {
                 PostMessage(g_hMessageWindow, APPWM_SWITCH_TO_NUMBER, g_altShiftLayout, (LPARAM)g_altShiftFocus);
             }
@@ -1523,37 +1681,39 @@ static void TrackAltShift(DWORD vk, bool down) {
     }
 }
 
-static bool HandleCapsLock(bool down) {
-    if (!down) {
-        bool swallowed = g_capsPress == CapsPress::Swallowed;
-        g_capsPress = CapsPress::Up;
-        return swallowed;
+static UINT GetShortcutAction(DWORD vk) {
+    bool configured = false;
+    for (const auto& shortcut : g_options.shortcuts) {
+        configured |= shortcut.key != 0 && shortcut.key == vk;
+    }
+    if (!configured || g_ignoreActive || IsKeyDown(VK_LWIN) || IsKeyDown(VK_RWIN)) {
+        return 0;
     }
 
-    if (g_capsPress != CapsPress::Up) {
-        return g_capsPress == CapsPress::Swallowed;
+    UINT modifiers = 0;
+    if (IsKeyDown(VK_CONTROL)) {
+        modifiers |= MOD_CONTROL;
+    }
+    if (IsKeyDown(VK_MENU)) {
+        modifiers |= MOD_ALT;
+    }
+    if (IsKeyDown(VK_SHIFT)) {
+        modifiers |= MOD_SHIFT;
     }
 
-    g_capsPress = CapsPress::Forwarded;
-    if (g_ignoreActive || IsKeyDown(VK_MENU) || IsKeyDown(VK_LWIN) || IsKeyDown(VK_RWIN)) {
-        return false;
+    // AltGr commonly presents as right Alt plus Control.
+    if ((modifiers & (MOD_CONTROL | MOD_ALT)) == (MOD_CONTROL | MOD_ALT) && IsKeyDown(VK_RMENU)) {
+        return 0;
     }
 
-    HWND focus = RemoteGetFocus();
-    if (focus == NULL) {
-        return false;
+    constexpr UINT Actions[] = {APPWM_SWITCH_LAYOUT, APPWM_SWITCH_AND_CONVERT, APPWM_CYCLE_CASE};
+    for (size_t i = 0; i < g_options.shortcuts.size(); i++) {
+        const auto& shortcut = g_options.shortcuts[i];
+        if (shortcut.key == vk && shortcut.modifiers == modifiers) {
+            return Actions[i];
+        }
     }
-
-    if (IsKeyDown(VK_CONTROL) || IsKeyDown(VK_SHIFT)) {
-        // Let the user release the modifiers before simulating copy/paste.
-        g_pendingCapsAction = IsKeyDown(VK_CONTROL) ? APPWM_SWITCH_AND_CONVERT : APPWM_CYCLE_CASE;
-        g_pendingCapsFocus = focus;
-    } else if (!PostMessage(g_hMessageWindow, APPWM_SWITCH_LAYOUT, 0, (LPARAM)focus)) {
-        return false;
-    }
-
-    g_capsPress = CapsPress::Swallowed;
-    return true;
+    return 0;
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -1564,21 +1724,38 @@ LRESULT CALLBACK LowLevelHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
         if ((data->flags & LLKHF_INJECTED) == 0) {
             bool down = wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN;
             DWORD vk = data->vkCode;
-            TrackAltShift(vk, down);
 
-            if (vk == VK_CAPITAL && HandleCapsLock(down)) {
+            if (vk < _countof(g_swallowedKeys) && g_swallowedKeys[vk]) {
+                if (!down) {
+                    g_swallowedKeys[vk] = false;
+                }
                 return 1;
             }
 
-            if (g_pendingCapsAction != 0) {
+            if (!g_settingsOpen && vk < _countof(g_swallowedKeys)) {
+                TrackAltShift(vk, down);
                 if (down) {
-                    // A different keystroke superseded the pending shortcut.
-                    g_pendingCapsAction = 0;
-                } else if (!IsModifierDownExcept(vk)) {
-                    if (!g_ignoreActive) {
-                        PostMessage(g_hMessageWindow, g_pendingCapsAction, 0, (LPARAM)g_pendingCapsFocus);
+                    g_pendingShortcutAction = 0;
+                    UINT action = GetShortcutAction(vk);
+                    if (action != 0 && !IsKeyDown(vk)) {
+                        HWND focus = RemoteGetFocus();
+                        if (focus != NULL) {
+                            if (IsModifierDownExcept(0)) {
+                                // Wait until copy and paste can run without the user's modifiers.
+                                g_pendingShortcutAction = action;
+                                g_pendingShortcutFocus = focus;
+                            } else if (!PostMessage(g_hMessageWindow, action, 0, (LPARAM)focus)) {
+                                return CallNextHookEx(g_hHook, nCode, wParam, lParam);
+                            }
+                            g_swallowedKeys[vk] = true;
+                            return 1;
+                        }
                     }
-                    g_pendingCapsAction = 0;
+                } else if (g_pendingShortcutAction && !IsModifierDownExcept(vk)) {
+                    if (!g_ignoreActive) {
+                        PostMessage(g_hMessageWindow, g_pendingShortcutAction, 0, (LPARAM)g_pendingShortcutFocus);
+                    }
+                    g_pendingShortcutAction = 0;
                 }
             }
         }

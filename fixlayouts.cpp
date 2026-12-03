@@ -395,7 +395,7 @@ static BOOL GetSelectedTextFromFocus(IUIAutomation* automation, WCHAR** ppText, 
 // The keystroke has to travel to the other application and be acted upon
 // there, which takes a good deal longer than it takes us to ask the question
 // again, so asking once and believing the answer finds nothing selected.
-static WCHAR* WaitForSelection(IUIAutomation* automation)
+static WCHAR* WaitForSelection(IUIAutomation* automation, const WCHAR* expected = NULL)
 {
 	for (int i = 0; i < SELECTION_ATTEMPTS; i++)
 	{
@@ -403,8 +403,9 @@ static WCHAR* WaitForSelection(IUIAutomation* automation)
 
 		WCHAR* text = NULL;
 		GetSelectedTextFromFocus(automation, &text, NULL);
-		if (text)
+		if (text && (!expected || wcscmp(text, expected) == 0))
 			return text;
+		free(text);
 	}
 
 	return NULL;
@@ -413,6 +414,7 @@ static WCHAR* WaitForSelection(IUIAutomation* automation)
 ///////////////////////////////////////////////////////////////////////////////
 HWND RemoteGetFocus();
 static BOOL SendKeyCombo(HWND focus, BYTE modifier, BYTE vk, BOOL extended = FALSE);
+static BOOL SelectSuffix(HWND focus, size_t length);
 
 ///////////////////////////////////////////////////////////////////////////////
 // Puts `dummy` on the clipboard, asks the active window to copy its selection
@@ -445,10 +447,69 @@ static WCHAR* CopySelectedText(HWND focus, const WCHAR* dummy)
 	return NULL;
 }
 
+// A key that types punctuation in one layout can type a letter in another.
+// Only whitespace separates words for layout correction.
+static const WCHAR* LastWordStart(const WCHAR* text)
+{
+	const WCHAR* start = NULL;
+	bool afterSpace = true;
+	for (; *text; text++)
+	{
+		WORD type = 0;
+		GetStringTypeW(CT_CTYPE1, text, 1, &type);
+		if (type & C1_CNTRL && *text != L'\t')
+			return NULL;
+		bool space = (type & C1_SPACE) != 0;
+		if (afterSpace && !space)
+			start = text;
+		afterSpace = space;
+	}
+	return start;
+}
+
+static WCHAR* ReadSelection(HWND focus, IUIAutomation* automation, const WCHAR* dummy,
+	const WCHAR* expected = NULL)
+{
+	WCHAR* text = automation ? WaitForSelection(automation, expected) : NULL;
+	if (!text)
+		text = CopySelectedText(focus, dummy);
+	return text;
+}
+
+static WCHAR* SelectLastWord(HWND focus, IUIAutomation* automation, const WCHAR* dummy)
+{
+	if (!SendKeyCombo(focus, VK_LSHIFT, VK_HOME, TRUE))
+		return NULL;
+	WCHAR* prefix = ReadSelection(focus, automation, dummy);
+	if (!prefix)
+		return NULL;
+
+	const WCHAR* word = LastWordStart(prefix);
+	if (word == prefix)
+		return prefix;
+
+	WCHAR* selected = NULL;
+	if (word && SelectSuffix(focus, wcslen(word)))
+	{
+		selected = ReadSelection(focus, automation, dummy, word);
+		// Different editors move by different character units. Verify the
+		// selection before pasting so adjacent text cannot be replaced.
+		if (selected && wcscmp(selected, word) == 0)
+		{
+			free(prefix);
+			return selected;
+		}
+	}
+	SendKeyCombo(focus, 0, VK_RIGHT, TRUE);
+	free(selected);
+	free(prefix);
+	return NULL;
+}
+
 ///////////////////////////////////////////////////////////////////////////////
 // Converts the text in the active window from one keyboard layout to another
 // using the clipboard.
-void ConvertSelectedTextInActiveWindow(HWND focus, HKL hklSource, HKL hklTarget)
+void ConvertSelectedTextInActiveWindow(HWND focus, HKL hklSource, HKL hklTarget, bool correctLastWord)
 {
 	if (focus != RemoteGetFocus())
 		return;
@@ -474,7 +535,18 @@ void ConvertSelectedTextInActiveWindow(HWND focus, HKL hklSource, HKL hklTarget)
 	// Ask UI Automation first: it hands us the selected text without going
 	// near the clipboard, and it also tells us when nothing is selected.
 	BOOL selectionKnown = GetSelectedTextFromFocus(automation, &sourceText, &isDocument);
-	if (selectionKnown && sourceText == NULL)
+	bool selectedLastWord = false;
+	if (correctLastWord && sourceText == NULL)
+	{
+		if (!selectionKnown)
+			sourceText = CopySelectedText(focus, dummy);
+		if (sourceText == NULL)
+		{
+			sourceText = SelectLastWord(focus, automation, dummy);
+			selectedLastWord = sourceText != NULL;
+		}
+	}
+	else if (selectionKnown && sourceText == NULL)
 	{
 		// Nothing is selected, so there is nothing to convert yet. In a field -
 		// a search box, an address bar - taking all of it is what the user
@@ -495,7 +567,7 @@ void ConvertSelectedTextInActiveWindow(HWND focus, HKL hklSource, HKL hklTarget)
 		automation = NULL;
 	}
 
-	if (sourceText == NULL)
+	if (sourceText == NULL && !correctLastWord)
 	{
 		// the application does not tell us, so go through the clipboard
 		sourceText = CopySelectedText(focus, dummy);
@@ -508,6 +580,7 @@ void ConvertSelectedTextInActiveWindow(HWND focus, HKL hklSource, HKL hklTarget)
 		}
 	}
 
+	bool pasted = false;
 	if (sourceText)
 	{
 		size_t length = wcslen(sourceText);
@@ -527,14 +600,18 @@ void ConvertSelectedTextInActiveWindow(HWND focus, HKL hklSource, HKL hklTarget)
 			{
 				// simulate Ctrl-V to paste the text, replacing the previous text
 				if (SendKeyCombo(focus, VK_LCONTROL, 'V'))
+				{
+					pasted = true;
 					Sleep(PASTE_WAIT);
+				}
 			}
 
 			free(targetText);
 		}
-
-		free(sourceText);
 	}
+	if (sourceText && selectedLastWord && !pasted)
+		SendKeyCombo(focus, 0, VK_RIGHT, TRUE);
+	free(sourceText);
 
 	// always restore the original clipboard data, even when nothing was
 	// converted: our dummy string must not be left on the clipboard
@@ -933,25 +1010,57 @@ BOOL SendKey(BYTE vk, BOOL extended)
 ///////////////////////////////////////////////////////////////////////////////
 // Send input only while the intended control still has focus and the user
 // has released the modifiers. Injecting releases changes their live state.
-static BOOL SendKeyCombo(HWND focus, BYTE modifier, BYTE vk, BOOL extended)
+static bool CanSendInput(HWND focus)
 {
 	const int keys[] = {VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN};
 	for (int key : keys)
 	{
 		if (GetAsyncKeyState(key) & 0x8000)
-			return FALSE;
+			return false;
 	}
-	if (focus != RemoteGetFocus())
+	return focus == RemoteGetFocus();
+}
+
+static BOOL SendKeyCombo(HWND focus, BYTE modifier, BYTE vk, BOOL extended)
+{
+	if (!CanSendInput(focus))
 		return FALSE;
 
-	BOOL extendedModifier = (modifier == VK_LWIN);
 	INPUT inputs[4];
-	FillKeyInput(&inputs[0], modifier, extendedModifier, FALSE);
-	FillKeyInput(&inputs[1], vk, extended, FALSE);
-	FillKeyInput(&inputs[2], vk, extended, TRUE);
-	FillKeyInput(&inputs[3], modifier, extendedModifier, TRUE);
+	UINT count = 0;
+	if (modifier != 0)
+		FillKeyInput(&inputs[count++], modifier, modifier == VK_LWIN, FALSE);
+	FillKeyInput(&inputs[count++], vk, extended, FALSE);
+	FillKeyInput(&inputs[count++], vk, extended, TRUE);
+	if (modifier != 0)
+		FillKeyInput(&inputs[count++], modifier, modifier == VK_LWIN, TRUE);
 
-	return SendInput(_countof(inputs), inputs, sizeof(INPUT)) == _countof(inputs);
+	return SendInput(count, inputs, sizeof(INPUT)) == count;
+}
+
+static BOOL SelectSuffix(HWND focus, size_t length)
+{
+	if (length > (UINT_MAX - 4) / 2 || length > (SIZE_MAX / sizeof(INPUT) - 4) / 2)
+		return FALSE;
+	UINT count = (UINT)(2 * length + 4);
+	INPUT* inputs = (INPUT*)malloc(count * sizeof(INPUT));
+	if (!inputs)
+		return FALSE;
+
+	// Collapse the line selection back to the caret, then select just its
+	// suffix. Send both steps together so no keystroke falls between them.
+	FillKeyInput(&inputs[0], VK_RIGHT, TRUE, FALSE);
+	FillKeyInput(&inputs[1], VK_RIGHT, TRUE, TRUE);
+	FillKeyInput(&inputs[2], VK_LSHIFT, FALSE, FALSE);
+	for (UINT i = 3; i < count - 1; i += 2)
+	{
+		FillKeyInput(&inputs[i], VK_LEFT, TRUE, FALSE);
+		FillKeyInput(&inputs[i + 1], VK_LEFT, TRUE, TRUE);
+	}
+	FillKeyInput(&inputs[count - 1], VK_LSHIFT, FALSE, TRUE);
+	BOOL selected = CanSendInput(focus) && SendInput(count, inputs, sizeof(INPUT)) == count;
+	free(inputs);
+	return selected;
 }
 
 // Windows itself advances to the next layout when it receives Win+Space.
