@@ -1,6 +1,34 @@
 #include "stdafx.h"
 #include "trayicon.h"
 
+int GetTrayIconSize(HWND hWnd)
+{
+    // Query DPI for the taskbar window or target window on Windows 10/11
+    HMODULE hUser32 = GetModuleHandle(L"user32.dll");
+    if (hUser32)
+    {
+        typedef UINT (WINAPI *GetDpiForWindowFn)(HWND);
+        typedef int (WINAPI *GetSystemMetricsForDpiFn)(int, UINT);
+
+        GetDpiForWindowFn pGetDpiForWindow = (GetDpiForWindowFn)GetProcAddress(hUser32, "GetDpiForWindow");
+        GetSystemMetricsForDpiFn pGetSystemMetricsForDpi = (GetSystemMetricsForDpiFn)GetProcAddress(hUser32, "GetSystemMetricsForDpi");
+
+        if (pGetDpiForWindow && pGetSystemMetricsForDpi)
+        {
+            HWND hTrayWnd = FindWindow(L"Shell_TrayWnd", NULL);
+            UINT dpi = pGetDpiForWindow(hTrayWnd ? hTrayWnd : hWnd);
+            if (dpi == 0)
+                dpi = 96;
+            int size = pGetSystemMetricsForDpi(SM_CXSMICON, dpi);
+            if (size > 0)
+                return size;
+        }
+    }
+
+    int size = GetSystemMetrics(SM_CXSMICON);
+    return (size > 0) ? size : 16;
+}
+
 void AddTrayIcon(HWND hWnd, UINT uID, UINT uCallbackMsg, UINT uIcon, LPCWSTR pszToolTip)
 {
     NOTIFYICONDATA  nid     = {0};
@@ -9,9 +37,13 @@ void AddTrayIcon(HWND hWnd, UINT uID, UINT uCallbackMsg, UINT uIcon, LPCWSTR psz
     nid.uID                 = uID;
     nid.uFlags              = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage    = uCallbackMsg;
-    nid.hIcon               = LoadSmallIcon(GetModuleHandle(NULL), uIcon);
+    nid.hIcon               = LoadSmallIcon(hWnd, GetModuleHandle(NULL), uIcon);
     wcscpy_s(nid.szTip, _countof(nid.szTip), pszToolTip);
     Shell_NotifyIcon(NIM_ADD, &nid);
+
+    // Request modern Windows notification area behavior
+    nid.uVersion = NOTIFYICON_VERSION_4;
+    Shell_NotifyIcon(NIM_SETVERSION, &nid);
 
     // the shell keeps a copy of the icon, so ours can go
     if (nid.hIcon)
@@ -27,7 +59,7 @@ void ModifyTrayIcon( HWND hWnd, UINT uID, UINT uIcon, LPCWSTR pszToolTip )
 
     if (uIcon != (UINT)-1) 
     {
-        nid.hIcon = LoadSmallIcon(GetModuleHandle( NULL ), uIcon);
+        nid.hIcon = LoadSmallIcon(hWnd, GetModuleHandle( NULL ), uIcon);
         nid.uFlags |= NIF_ICON;
     }
 
@@ -53,60 +85,113 @@ void RemoveTrayIcon(HWND hWnd, UINT uID)
     Shell_NotifyIcon( NIM_DELETE, &nid );
 }
 
-HICON LoadSmallIcon(HINSTANCE hInstance, UINT uID)
+HICON LoadSmallIcon(HWND hWnd, HINSTANCE hInstance, UINT uID)
 {
-    // ask for the size the shell wants a small icon to be rather than a fixed
-    // 16x16, which is wrong on a high DPI display
-    int size = GetSystemMetrics(SM_CXSMICON);
-    if (size <= 0)
-        size = 16;
-
+    int size = GetTrayIconSize(hWnd);
     return (HICON)LoadImage(hInstance, MAKEINTRESOURCE(uID), IMAGE_ICON, size, size, 0);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
-// Draws a small icon that says `text`, so that the notification area can show
-// which language is active instead of a logo that never changes.
-//
-// The icon is built the classic way, from a colour bitmap and an AND mask: a
-// mask bit of one leaves the pixel transparent, a zero lets the colour through.
-// Drawing the same text into both, black on black for the mask, puts the
-// letters in the colour and leaves the rest of the square see-through.
-// Antialiasing is off on purpose - the mask is monochrome and could not
-// describe half transparent pixels, so smoothed edges would come out as fringe.
-HICON CreateTextIcon(LPCWSTR text, COLORREF color)
+// Draws a 32-bit ARGB antialiased icon that shows `text`, so that the
+// notification area in Windows 10 and 11 displays smooth, crisp text on both
+// light and dark taskbars at any DPI scaling.
+HICON CreateTextIcon(HWND hWnd, LPCWSTR text, COLORREF color)
 {
-    int size = GetSystemMetrics(SM_CXSMICON);
-    if (size <= 0)
-        size = 16;
+    int size = GetTrayIconSize(hWnd);
 
     HDC screenDC = GetDC(NULL);
-    HDC memDC = CreateCompatibleDC(screenDC);
+
+    // Create 32-bit ARGB DIB section
+    BITMAPINFO bmi = {0};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = size;
+    bmi.bmiHeader.biHeight = -size; // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    RGBQUAD* pBits = NULL;
+    HBITMAP colorBitmap = CreateDIBSection(screenDC, &bmi, DIB_RGB_COLORS, (void**)&pBits, NULL, 0);
+
+    // Two offscreen DCs: one on black, one on white to compute exact alpha channel
+    HDC dcBlack = CreateCompatibleDC(screenDC);
+    HDC dcWhite = CreateCompatibleDC(screenDC);
+
+    HBITMAP bmpBlack = CreateCompatibleBitmap(screenDC, size, size);
+    HBITMAP bmpWhite = CreateCompatibleBitmap(screenDC, size, size);
+
+    HBITMAP oldBlack = (HBITMAP)SelectObject(dcBlack, bmpBlack);
+    HBITMAP oldWhite = (HBITMAP)SelectObject(dcWhite, bmpWhite);
+
     RECT rect = {0, 0, size, size};
+    FillRect(dcBlack, &rect, (HBRUSH)GetStockObject(BLACK_BRUSH));
+    FillRect(dcWhite, &rect, (HBRUSH)GetStockObject(WHITE_BRUSH));
 
     HFONT font = CreateFont(-(size * 7 / 10), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, NONANTIALIASED_QUALITY,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
         DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    HFONT oldFont = (HFONT)SelectObject(memDC, font);
-    SetBkMode(memDC, TRANSPARENT);
 
-    // the mask: white (one, transparent) everywhere, black (zero) under the text
+    HFONT oldFontB = (HFONT)SelectObject(dcBlack, font);
+    HFONT oldFontW = (HFONT)SelectObject(dcWhite, font);
+
+    SetBkMode(dcBlack, TRANSPARENT);
+    SetBkMode(dcWhite, TRANSPARENT);
+    SetTextColor(dcBlack, color);
+    SetTextColor(dcWhite, color);
+
+    DrawText(dcBlack, text, -1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    DrawText(dcWhite, text, -1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+    BITMAPINFO bmiRead = {0};
+    bmiRead.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmiRead.bmiHeader.biWidth = size;
+    bmiRead.bmiHeader.biHeight = -size;
+    bmiRead.bmiHeader.biPlanes = 1;
+    bmiRead.bmiHeader.biBitCount = 32;
+    bmiRead.bmiHeader.biCompression = BI_RGB;
+
+    RGBQUAD* bitsBlack = (RGBQUAD*)malloc(sizeof(RGBQUAD) * size * size);
+    RGBQUAD* bitsWhite = (RGBQUAD*)malloc(sizeof(RGBQUAD) * size * size);
+
+    if (bitsBlack && bitsWhite && pBits)
+    {
+        GetDIBits(dcBlack, bmpBlack, 0, size, bitsBlack, &bmiRead, DIB_RGB_COLORS);
+        GetDIBits(dcWhite, bmpWhite, 0, size, bitsWhite, &bmiRead, DIB_RGB_COLORS);
+
+        for (int i = 0; i < size * size; i++)
+        {
+            int dr = (int)bitsWhite[i].rgbRed - (int)bitsBlack[i].rgbRed;
+            int dg = (int)bitsWhite[i].rgbGreen - (int)bitsBlack[i].rgbGreen;
+            int db = (int)bitsWhite[i].rgbBlue - (int)bitsBlack[i].rgbBlue;
+            int diff = (dr + dg + db) / 3;
+
+            int alpha = 255 - diff;
+            if (alpha < 0) alpha = 0;
+            if (alpha > 255) alpha = 255;
+
+            pBits[i].rgbReserved = (BYTE)alpha;
+            pBits[i].rgbRed = bitsBlack[i].rgbRed;
+            pBits[i].rgbGreen = bitsBlack[i].rgbGreen;
+            pBits[i].rgbBlue = bitsBlack[i].rgbBlue;
+        }
+    }
+
+    free(bitsBlack);
+    free(bitsWhite);
+
+    SelectObject(dcBlack, oldFontB);
+    SelectObject(dcWhite, oldFontW);
+    DeleteObject(font);
+
+    SelectObject(dcBlack, oldBlack);
+    SelectObject(dcWhite, oldWhite);
+    DeleteObject(bmpBlack);
+    DeleteObject(bmpWhite);
+    DeleteDC(dcBlack);
+    DeleteDC(dcWhite);
+
+    // 1-bit mask (all zeros for 32-bit icon with alpha channel)
     HBITMAP mask = CreateBitmap(size, size, 1, 1, NULL);
-    HBITMAP oldBitmap = (HBITMAP)SelectObject(memDC, mask);
-    FillRect(memDC, &rect, (HBRUSH)GetStockObject(WHITE_BRUSH));
-    SetTextColor(memDC, RGB(0, 0, 0));
-    DrawText(memDC, text, -1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    SelectObject(memDC, oldBitmap);
-
-    // the colours: black everywhere, the text in the colour we were given
-    HBITMAP colorBitmap = CreateCompatibleBitmap(screenDC, size, size);
-    oldBitmap = (HBITMAP)SelectObject(memDC, colorBitmap);
-    FillRect(memDC, &rect, (HBRUSH)GetStockObject(BLACK_BRUSH));
-    SetTextColor(memDC, color);
-    DrawText(memDC, text, -1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    SelectObject(memDC, oldBitmap);
-
-    SelectObject(memDC, oldFont);
 
     ICONINFO iconInfo = {0};
     iconInfo.fIcon = TRUE;
@@ -116,8 +201,6 @@ HICON CreateTextIcon(LPCWSTR text, COLORREF color)
 
     DeleteObject(colorBitmap);
     DeleteObject(mask);
-    DeleteObject(font);
-    DeleteDC(memDC);
     ReleaseDC(NULL, screenDC);
 
     return icon;
@@ -132,7 +215,7 @@ void SetTrayIconText(HWND hWnd, UINT uID, LPCWSTR text, COLORREF color, LPCWSTR 
     nid.hWnd    = hWnd;
     nid.uID     = uID;
     nid.uFlags  = NIF_ICON;
-    nid.hIcon   = CreateTextIcon(text, color);
+    nid.hIcon   = CreateTextIcon(hWnd, text, color);
 
     if (pszToolTip)
     {

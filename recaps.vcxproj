@@ -61,6 +61,7 @@
     <ClCompile>
       <WarningLevel>Level4</WarningLevel>
       <ConformanceMode>true</ConformanceMode>
+      <LanguageStandard>stdcpp17</LanguageStandard>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>stdafx.h</PrecompiledHeaderFile>
@@ -76,6 +77,7 @@
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <DataExecutionPrevention>true</DataExecutionPrevention>
       <RandomizedBaseAddress>true</RandomizedBaseAddress>
+      <HighEntropyVA Condition="'$(Platform)'!='Win32'">true</HighEntropyVA>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)' == 'Debug'">
@@ -109,7 +111,9 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="fixlayouts.cpp" />
+    <ClCompile Include="indicator.cpp" />
     <ClCompile Include="recaps.cpp" />
+    <ClCompile Include="settings_ui.cpp" />
     <ClCompile Include="stdafx.cpp">
       <PrecompiledHeader>Create</PrecompiledHeader>
     </ClCompile>
@@ -118,7 +122,9 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="fixlayouts.h" />
+    <ClInclude Include="indicator.h" />
     <ClInclude Include="resource.h" />
+    <ClInclude Include="settings_ui.h" />
     <ClInclude Include="stdafx.h" />
     <ClInclude Include="trayicon.h" />
     <ClInclude Include="utils.h" />

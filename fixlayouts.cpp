@@ -22,7 +22,7 @@
 
 // How long the application gets to read the clipboard after we paste,
 // before the previous contents go back on it
-#define PASTE_WAIT 400
+#define PASTE_WAIT 60
 
 // The window that owns the clipboard while we work with it
 static HWND g_clipboardWindow = NULL;
@@ -333,16 +333,13 @@ void FreeClipboardData(ClipboardData* formats)
 // NULL when nothing is selected; free it with free(). *pIsDocument, when
 // asked for, says whether what has the focus is a document rather than a
 // field, which decides what selecting everything would mean.
-static BOOL GetSelectedTextFromFocus(WCHAR** ppText, BOOL* pIsDocument)
+static BOOL GetSelectedTextFromFocus(IUIAutomation* automation, WCHAR** ppText, BOOL* pIsDocument)
 {
 	*ppText = NULL;
 	if (pIsDocument)
 		*pIsDocument = FALSE;
 
-	IUIAutomation* automation = NULL;
-	HRESULT hr = CoCreateInstance(CLSID_CUIAutomation, NULL, CLSCTX_INPROC_SERVER,
-		IID_IUIAutomation, (void**)&automation);
-	if (FAILED(hr) || automation == NULL)
+	if (!automation)
 		return FALSE;
 
 	BOOL answered = FALSE;
@@ -389,7 +386,6 @@ static BOOL GetSelectedTextFromFocus(WCHAR** ppText, BOOL* pIsDocument)
 		focused->Release();
 	}
 
-	automation->Release();
 	return answered;
 }
 
@@ -399,20 +395,24 @@ static BOOL GetSelectedTextFromFocus(WCHAR** ppText, BOOL* pIsDocument)
 // The keystroke has to travel to the other application and be acted upon
 // there, which takes a good deal longer than it takes us to ask the question
 // again, so asking once and believing the answer finds nothing selected.
-static WCHAR* WaitForSelection()
+static WCHAR* WaitForSelection(IUIAutomation* automation)
 {
 	for (int i = 0; i < SELECTION_ATTEMPTS; i++)
 	{
 		Sleep(SELECTION_WAIT);
 
 		WCHAR* text = NULL;
-		GetSelectedTextFromFocus(&text, NULL);
+		GetSelectedTextFromFocus(automation, &text, NULL);
 		if (text)
 			return text;
 	}
 
 	return NULL;
 }
+
+///////////////////////////////////////////////////////////////////////////////
+HWND RemoteGetFocus();
+static BOOL SendKeyCombo(HWND focus, BYTE modifier, BYTE vk, BOOL extended = FALSE);
 
 ///////////////////////////////////////////////////////////////////////////////
 // Puts `dummy` on the clipboard, asks the active window to copy its selection
@@ -422,13 +422,14 @@ static WCHAR* WaitForSelection()
 // anything was selected at all. EM_GETSEL, which this used to ask the focused
 // control, cannot tell us: the pointers it writes through mean nothing in
 // another process.
-static WCHAR* CopySelectedText(const WCHAR* dummy)
+static WCHAR* CopySelectedText(HWND focus, const WCHAR* dummy)
 {
 	if (!SetClipboardText(dummy))
 		return NULL;
 
 	// copy the selected text by simulating Ctrl-C
-	SendKeyCombo(VK_CONTROL, 'C', FALSE);
+	if (!SendKeyCombo(focus, VK_LCONTROL, 'C'))
+		return NULL;
 
 	for (int i = 0; i < COPY_ATTEMPTS; i++)
 	{
@@ -447,8 +448,11 @@ static WCHAR* CopySelectedText(const WCHAR* dummy)
 ///////////////////////////////////////////////////////////////////////////////
 // Converts the text in the active window from one keyboard layout to another
 // using the clipboard.
-void ConvertSelectedTextInActiveWindow(HKL hklSource, HKL hklTarget)
+void ConvertSelectedTextInActiveWindow(HWND focus, HKL hklSource, HKL hklTarget)
 {
+	if (focus != RemoteGetFocus())
+		return;
+
 	const WCHAR dummy[] = L"__RECAPS__";
 
 	// store previous clipboard data. if we cannot, we leave the clipboard
@@ -463,9 +467,13 @@ void ConvertSelectedTextInActiveWindow(HKL hklSource, HKL hklTarget)
 	WCHAR* sourceText = NULL;
 	BOOL isDocument = FALSE;
 
+	IUIAutomation* automation = NULL;
+	CoCreateInstance(CLSID_CUIAutomation, NULL, CLSCTX_INPROC_SERVER,
+		IID_IUIAutomation, (void**)&automation);
+
 	// Ask UI Automation first: it hands us the selected text without going
 	// near the clipboard, and it also tells us when nothing is selected.
-	BOOL selectionKnown = GetSelectedTextFromFocus(&sourceText, &isDocument);
+	BOOL selectionKnown = GetSelectedTextFromFocus(automation, &sourceText, &isDocument);
 	if (selectionKnown && sourceText == NULL)
 	{
 		// Nothing is selected, so there is nothing to convert yet. In a field -
@@ -474,24 +482,29 @@ void ConvertSelectedTextInActiveWindow(HKL hklSource, HKL hklTarget)
 		// the entire text, so the line up to the caret is taken instead: a
 		// phrase of short words is one line, and taking only the word before
 		// the caret would leave the rest of it in the wrong layout.
-		if (isDocument)
-			SendKeyCombo(VK_SHIFT, VK_HOME, TRUE);
-		else
-			SendKeyCombo(VK_CONTROL, 'A', FALSE);
+		BOOL selected = isDocument
+			? SendKeyCombo(focus, VK_LSHIFT, VK_HOME, TRUE)
+			: SendKeyCombo(focus, VK_LCONTROL, 'A');
+		if (selected)
+			sourceText = WaitForSelection(automation);
+	}
 
-		sourceText = WaitForSelection();
+	if (automation)
+	{
+		automation->Release();
+		automation = NULL;
 	}
 
 	if (sourceText == NULL)
 	{
 		// the application does not tell us, so go through the clipboard
-		sourceText = CopySelectedText(dummy);
+		sourceText = CopySelectedText(focus, dummy);
 		if (!sourceText && !isDocument)
 		{
 			// nothing was selected: select the whole field and try again. Never
 			// in a document, where that would mean the whole text.
-			SendKeyCombo(VK_CONTROL, 'A', FALSE);
-			sourceText = CopySelectedText(dummy);
+			if (SendKeyCombo(focus, VK_LCONTROL, 'A'))
+				sourceText = CopySelectedText(focus, dummy);
 		}
 	}
 
@@ -513,14 +526,8 @@ void ConvertSelectedTextInActiveWindow(HKL hklSource, HKL hklTarget)
 				SetClipboardText(targetText))
 			{
 				// simulate Ctrl-V to paste the text, replacing the previous text
-				SendKeyCombo(VK_CONTROL, 'V', FALSE);
-
-				// Give the application time to actually read the clipboard before
-				// the previous contents go back on it. It reads it when it gets
-				// round to handling the keystroke rather than when we send it, and
-				// putting the old contents back too early is what makes the wrong
-				// text land in the document.
-				Sleep(PASTE_WAIT);
+				if (SendKeyCombo(focus, VK_LCONTROL, 'V'))
+					Sleep(PASTE_WAIT);
 			}
 
 			free(targetText);
@@ -533,6 +540,234 @@ void ConvertSelectedTextInActiveWindow(HKL hklSource, HKL hklTarget)
 	// converted: our dummy string must not be left on the clipboard
 	RestoreClipboardData(&prevClipboardData);
 	FreeClipboardData(&prevClipboardData);
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// Converts text in the active window only if text is already selected.
+// Does nothing and avoids touching the clipboard if no selection is found.
+void ConvertOnlySelectedText(HWND focus, HKL hklSource, HKL hklTarget)
+{
+	if (focus != RemoteGetFocus() || hklSource == NULL || hklTarget == NULL || hklSource == hklTarget)
+		return;
+
+	IUIAutomation* automation = NULL;
+	CoCreateInstance(CLSID_CUIAutomation, NULL, CLSCTX_INPROC_SERVER,
+		IID_IUIAutomation, (void**)&automation);
+	if (!automation)
+		return;
+
+	WCHAR* sourceText = NULL;
+	BOOL isDocument = FALSE;
+	BOOL selectionKnown = GetSelectedTextFromFocus(automation, &sourceText, &isDocument);
+	automation->Release();
+
+	// If UI Automation confirmed that there is an existing non-empty selection:
+	if (selectionKnown && sourceText != NULL && sourceText[0] != L'\0')
+	{
+		ClipboardData prevClipboardData;
+		if (!StoreClipboardData(&prevClipboardData))
+		{
+			free(sourceText);
+			return;
+		}
+
+		size_t length = wcslen(sourceText);
+		WCHAR* targetText = (WCHAR*)malloc(sizeof(WCHAR) * (length + 1));
+		if (targetText)
+		{
+			int matches = 0;
+			HKL hklDetected = DetectLayoutFromString(sourceText, &matches);
+			if (matches == 1)
+				hklSource = hklDetected;
+
+			if (LayoutConvertString(sourceText, targetText, length + 1, hklSource, hklTarget) &&
+				SetClipboardText(targetText))
+			{
+				if (SendKeyCombo(focus, VK_LCONTROL, 'V'))
+					Sleep(PASTE_WAIT);
+			}
+
+			free(targetText);
+		}
+
+		RestoreClipboardData(&prevClipboardData);
+		FreeClipboardData(&prevClipboardData);
+		free(sourceText);
+	}
+	else if (sourceText != NULL)
+	{
+		free(sourceText);
+	}
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// Cycles string case between lower, UPPER, and Title Case.
+// Also inverts accidental CapsLock typos (e.g., "пРИВЕТ" -> "Привет").
+static void CycleStringCase(const WCHAR* src, WCHAR* dst, size_t size)
+{
+	if (!src || !dst || size == 0)
+		return;
+
+	size_t len = wcslen(src);
+	if (len == 0 || size <= len)
+	{
+		if (size > 0) dst[0] = L'\0';
+		return;
+	}
+
+	size_t countUpper = 0;
+	size_t countLower = 0;
+	BOOL firstIsUpper = FALSE;
+
+	for (size_t i = 0; i < len; i++)
+	{
+		WCHAR c = src[i];
+		BOOL upper = IsCharUpperW(c);
+		BOOL lower = IsCharLowerW(c);
+		if (upper || lower)
+		{
+			if (countUpper == 0 && countLower == 0)
+				firstIsUpper = upper;
+			if (upper)
+				countUpper++;
+			else
+				countLower++;
+		}
+	}
+
+	enum CaseMode { MODE_UPPER, MODE_LOWER, MODE_TITLE, MODE_INVERT };
+	CaseMode mode = MODE_LOWER;
+
+	if (countLower > 0 && countUpper == 0)
+	{
+		// all lower -> UPPER
+		mode = MODE_UPPER;
+	}
+	else if (countUpper > 0 && countLower == 0)
+	{
+		// ALL UPPER -> Title Case
+		mode = MODE_TITLE;
+	}
+	else if (!firstIsUpper && countUpper > 0)
+	{
+		// Inverted caps lock accidental typo (e.g. "пРИВЕТ" or "hELLO") -> "Привет" / "Hello"
+		mode = MODE_INVERT;
+	}
+	else
+	{
+		// Title case or mixed -> all lower
+		mode = MODE_LOWER;
+	}
+
+	BOOL newWord = TRUE;
+	for (size_t i = 0; i < len; i++)
+	{
+		WCHAR c = src[i];
+		dst[i] = c;
+		switch (mode)
+		{
+		case MODE_UPPER:
+			CharUpperBuffW(&dst[i], 1);
+			break;
+		case MODE_LOWER:
+			CharLowerBuffW(&dst[i], 1);
+			break;
+		case MODE_TITLE:
+			if (IsCharAlphaW(c))
+			{
+				if (newWord)
+					CharUpperBuffW(&dst[i], 1);
+				else
+					CharLowerBuffW(&dst[i], 1);
+				newWord = FALSE;
+			}
+			else
+			{
+				newWord = TRUE;
+			}
+			break;
+		case MODE_INVERT:
+			if (IsCharUpperW(c))
+				CharLowerBuffW(&dst[i], 1);
+			else if (IsCharLowerW(c))
+				CharUpperBuffW(&dst[i], 1);
+			break;
+		}
+	}
+	dst[len] = L'\0';
+	// A single capital (or a series of initials) is already in title case.
+	if (mode == MODE_TITLE && wcscmp(src, dst) == 0)
+		CharLowerBuffW(dst, (DWORD)len);
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// Cycles the case of selected text (or current field/line) in the active window
+void CycleCaseInActiveWindow(HWND focus)
+{
+	if (focus != RemoteGetFocus())
+		return;
+
+	const WCHAR dummy[] = L"__RECAPS__";
+
+	ClipboardData prevClipboardData;
+	if (!StoreClipboardData(&prevClipboardData))
+		return;
+
+	WCHAR* sourceText = NULL;
+	BOOL isDocument = FALSE;
+
+	IUIAutomation* automation = NULL;
+	CoCreateInstance(CLSID_CUIAutomation, NULL, CLSCTX_INPROC_SERVER,
+		IID_IUIAutomation, (void**)&automation);
+
+	BOOL selectionKnown = GetSelectedTextFromFocus(automation, &sourceText, &isDocument);
+	if (selectionKnown && sourceText == NULL)
+	{
+		BOOL selected = isDocument
+			? SendKeyCombo(focus, VK_LSHIFT, VK_HOME, TRUE)
+			: SendKeyCombo(focus, VK_LCONTROL, 'A');
+		if (selected)
+			sourceText = WaitForSelection(automation);
+	}
+
+	if (automation)
+		automation->Release();
+
+	if (sourceText == NULL)
+	{
+		sourceText = CopySelectedText(focus, dummy);
+		if (!sourceText && !isDocument)
+		{
+			if (SendKeyCombo(focus, VK_LCONTROL, 'A'))
+				sourceText = CopySelectedText(focus, dummy);
+		}
+	}
+
+	if (sourceText)
+	{
+		size_t length = wcslen(sourceText);
+		WCHAR* targetText = (WCHAR*)malloc(sizeof(WCHAR) * (length + 1));
+		if (targetText)
+		{
+			CycleStringCase(sourceText, targetText, length + 1);
+			if (wcscmp(sourceText, targetText) != 0 && SetClipboardText(targetText))
+			{
+				if (SendKeyCombo(focus, VK_LCONTROL, 'V'))
+					Sleep(PASTE_WAIT);
+			}
+			free(targetText);
+		}
+		free(sourceText);
+	}
+
+	RestoreClipboardData(&prevClipboardData);
+	FreeClipboardData(&prevClipboardData);
+}
+
+static inline BOOL IsCyrillicLayout(HKL hkl)
+{
+	WORD lang = PRIMARYLANGID(LOWORD((ULONG_PTR)hkl));
+	return (lang == LANG_RUSSIAN || lang == LANG_UKRAINIAN || lang == LANG_BELARUSIAN);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -560,6 +795,11 @@ WCHAR LayoutConvertChar(WCHAR ch, HKL hklSource, HKL hklTarget)
 			case L'\'': return L',';
 		}
 	}
+	else if (ch == L'\x2116' && !IsCyrillicLayout(hklTarget))
+	{
+		// № has no virtual key in US layout; map it to '#' (same physical key Shift+3)
+		return L'#';
+	}
 
 	// get the virtual key code and the shift state using the character and the source keyboard layout
 	SHORT vkAndShift = VkKeyScanEx(ch, hklSource);
@@ -576,13 +816,17 @@ WCHAR LayoutConvertChar(WCHAR ch, HKL hklSource, HKL hklTarget)
 	if (shift & 2) keyState[VK_CONTROL] = 0x80;
 	if (shift & 4) keyState[VK_MENU] = 0x80;
 
-	// convert virtual key and key state to a new character using the target keyboard layout
+	// convert virtual key and key state to a new character using the target keyboard layout.
+	// We pass scan code and flag 0x04 (bit 2) so that ToUnicodeEx does not modify the
+	// internal keyboard driver state (such as dead-key buffer) on Windows 10/11.
 	WCHAR buffer[10] = {0};
-	int result = ToUnicodeEx(vk, 0, keyState, buffer, 10, 0, hklTarget);
+	UINT scanCode = MapVirtualKeyEx(vk, MAPVK_VK_TO_VSC, hklSource);
+	int result = ToUnicodeEx(vk, scanCode, keyState, buffer, _countof(buffer), 0x04, hklTarget);
 
-	// result can be more than 1 if the character in the source layout is represented by 
-	// several characters in the target layout, but we ignore this to simplify the function.
-	if (result == 1)
+	// result can be 1 (single char) or -1 (dead-key char).
+	// result can also be > 1 if the char translates to multiple characters in target layout,
+	// but we take the first char to keep simple 1:1 mapping.
+	if (result == 1 || result == -1)
 		return buffer[0];
 	
 	// conversion failed for some reason
@@ -687,43 +931,31 @@ BOOL SendKey(BYTE vk, BOOL extended)
 }
 
 ///////////////////////////////////////////////////////////////////////////////
-// Simulates a key combination (such as Ctrl+X) in the active window
-BOOL SendKeyCombo(BYTE vkModifier, BYTE vk, BOOL extended)
+// Send input only while the intended control still has focus and the user
+// has released the modifiers. Injecting releases changes their live state.
+static BOOL SendKeyCombo(HWND focus, BYTE modifier, BYTE vk, BOOL extended)
 {
-	// Leave the modifier alone when the user is already holding it down, which
-	// is the usual case here: the shortcut that got us going contains it.
-	BOOL modPressed = (GetAsyncKeyState(vkModifier) & 0x8000) != 0;
+	const int keys[] = {VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN};
+	for (int key : keys)
+	{
+		if (GetAsyncKeyState(key) & 0x8000)
+			return FALSE;
+	}
+	if (focus != RemoteGetFocus())
+		return FALSE;
 
+	BOOL extendedModifier = (modifier == VK_LWIN);
 	INPUT inputs[4];
-	UINT count = 0;
-	if (!modPressed)
-		FillKeyInput(&inputs[count++], vkModifier, FALSE, FALSE);
-	FillKeyInput(&inputs[count++], vk, extended, FALSE);
-	FillKeyInput(&inputs[count++], vk, extended, TRUE);
-	if (!modPressed)
-		FillKeyInput(&inputs[count++], vkModifier, FALSE, TRUE);
+	FillKeyInput(&inputs[0], modifier, extendedModifier, FALSE);
+	FillKeyInput(&inputs[1], vk, extended, FALSE);
+	FillKeyInput(&inputs[2], vk, extended, TRUE);
+	FillKeyInput(&inputs[3], modifier, extendedModifier, TRUE);
 
-	return SendInput(count, inputs, sizeof(INPUT)) == count;
+	return SendInput(_countof(inputs), inputs, sizeof(INPUT)) == _countof(inputs);
 }
 
-///////////////////////////////////////////////////////////////////////////////
-// Presses Win+Space, the shortcut Windows acts on by itself.
-//
-// It is the last resort for windows that answer neither the layout change
-// message nor the request made through TSF. Because the system is what acts
-// on it, it reaches a little further than talking to the window does. What it
-// cannot do is pick a particular layout: it only moves on to the next one,
-// which is the same thing when two are installed.
-//
-// It does not reach a protected window such as the Windows Security credential
-// prompt: injected input is dropped there. See VerifySwitch in recaps.cpp.
-BOOL SendSystemLayoutShortcut()
+// Windows itself advances to the next layout when it receives Win+Space.
+BOOL SendSystemLayoutShortcut(HWND focus)
 {
-	INPUT inputs[4];
-	FillKeyInput(&inputs[0], VK_LWIN, TRUE, FALSE);
-	FillKeyInput(&inputs[1], VK_SPACE, FALSE, FALSE);
-	FillKeyInput(&inputs[2], VK_SPACE, FALSE, TRUE);
-	FillKeyInput(&inputs[3], VK_LWIN, TRUE, TRUE);
-
-	return SendInput(4, inputs, sizeof(INPUT)) == 4;
+	return SendKeyCombo(focus, VK_LWIN, VK_SPACE);
 }

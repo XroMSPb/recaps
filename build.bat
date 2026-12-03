@@ -2,7 +2,7 @@
 setlocal
 
 :: Keep VERSION in sync with version.h and with AppVersion in setup.iss
-set VERSION=0.9
+set VERSION=0.10
 set CONFIG=Release
 set PLATFORMS=Win32 x64
 
@@ -15,6 +15,14 @@ set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
 if not exist "%VSWHERE%" goto nomsbuild
 for /f "usebackq tokens=*" %%i in (`"%VSWHERE%" -latest -prerelease -products * -requires Microsoft.Component.MSBuild -find MSBuild\**\Bin\MSBuild.exe`) do set "MSBUILD=%%i"
 if not defined MSBUILD goto nomsbuild
+
+:: locate Inno Setup compiler (iscc)
+set "ISCC="
+for /f "tokens=*" %%i in ('where iscc 2^>nul') do set "ISCC=%%i"
+if not defined ISCC if exist "%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe" set "ISCC=%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe"
+if not defined ISCC if exist "%ProgramFiles%\Inno Setup 6\ISCC.exe" set "ISCC=%ProgramFiles%\Inno Setup 6\ISCC.exe"
+if not defined ISCC if exist "%ProgramFiles(x86)%\Inno Setup 5\ISCC.exe" set "ISCC=%ProgramFiles(x86)%\Inno Setup 5\ISCC.exe"
+if not defined ISCC if exist "%ProgramFiles%\Inno Setup 5\ISCC.exe" set "ISCC=%ProgramFiles%\Inno Setup 5\ISCC.exe"
 
 :: clean up
 if exist Output rd /s /q Output
@@ -29,8 +37,15 @@ for %%p in (%PLATFORMS%) do (
 )
 
 :: build binary distribution using Inno Setup
-iscc /DMyAppVersion=%VERSION% /F"recaps-%VERSION%-setup" setup.iss
-if errorlevel 1 goto error
+if not defined ISCC (
+    echo WARNING: Inno Setup compiler [iscc.exe] was not found. Installer will not be built.
+) else (
+    "%ISCC%" /DMyAppVersion=%VERSION% /F"recaps-%VERSION%-setup" setup.iss
+    if errorlevel 1 goto error
+)
+
+:: ensure Output directory exists
+if not exist Output mkdir Output
 
 :: copy the standalone exes next to the installer
 for %%p in (%PLATFORMS%) do (

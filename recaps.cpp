@@ -27,6 +27,8 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "version.h"
 #include "trayicon.h"
 #include "fixlayouts.h"
+#include "indicator.h"
+#include "settings_ui.h"
 #include "utils.h"
 
 #define HELP_MESSAGE \
@@ -35,13 +37,15 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
     L"\r\n"\
     L"Capslock changes the current keyboard language.\r\n"\
     L"Ctrl-Capslock fixes text you typed in the wrong language.\r\n"\
+    L"Shift-Capslock cycles case of selected text (lower/UPPER/Title).\r\n"\
     L"Alt-Capslock is the old Capslock that lets you type in CAPITAL.\r\n"\
     L"\r\n"\
     L"LeftAlt-LeftShift sets the current language to the first in list\r\n"\
     L"RightAlt-RightShift sets the current language to the second in list\r\n"\
     L"\r\n"\
     L"http://www.gooli.org/blog/recaps\r\n\r\n"\
-    L"Eli Golovinsky, Israel 2008\r\n"
+    L"Eli Golovinsky, Israel 2008\r\n"\
+    L"Co-author: XroM\r\n"
 
 #define HELP_TITLE \
     L"Recaps " RECAPS_VERSION_STRW L" - Retake your Capslock!"
@@ -56,9 +60,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #define APPWM_SWITCH_LAYOUT      (WM_APP + 2)
 #define APPWM_SWITCH_AND_CONVERT (WM_APP + 3)
 #define APPWM_SWITCH_TO_NUMBER   (WM_APP + 4)
-// posted by whichever thread asked for a switch, so that the timer that
-// checks on it is set by the thread that owns the window
-#define APPWM_VERIFY_SWITCH      (WM_APP + 5)
+#define APPWM_CYCLE_CASE         (WM_APP + 6)
 
 //  Our commands
 #define ID_ABOUT             2000
@@ -66,6 +68,10 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #define ID_AUTOSTART         2002
 #define ID_PAUSE             2003
 #define ID_IGNORE_APP        2004
+#define ID_AUTOSTART_ADMIN   2005
+#define ID_CARET_INDICATOR   2006
+#define ID_SOUND_FEEDBACK    2007
+#define ID_MANAGE_IGNORED    2008
 // one command per installed language, so they start clear of the rest
 #define ID_LANG              2100
 
@@ -121,16 +127,17 @@ UINT g_uTaskbarCreated = 0;
 // the clipboard.
 volatile LONG g_converting = 0;
 
-// The applications Recaps leaves alone, the executable owning the foreground
-// window, and whether that window is one of them. The hook reads the flag.
+// The applications Recaps leaves alone, the last application offered by the
+// tray menu, and whether to ignore the foreground window.
 WCHAR g_ignored[MAX_IGNORED][MAX_PATH] = {0};
 UINT g_ignoredCount = 0;
-WCHAR g_foregroundApp[MAX_PATH] = L"";
 WCHAR g_menuApp[MAX_PATH] = L"";
 volatile LONG g_ignoreActive = 0;
 
 // Set while Recaps is paused and the hook is deliberately not installed
 BOOL g_paused = FALSE;
+BOOL g_caretIndicator = TRUE;
+BOOL g_soundFeedback = FALSE;
 HWINEVENTHOOK g_hWinEventHook = NULL;
 
 // The layout the tray icon is currently showing
@@ -140,6 +147,7 @@ HKL g_shownLayout = NULL;
 // window took any notice of it
 HKL g_switchFrom = NULL;
 HKL g_switchTo = NULL;
+HWND g_switchFocus = NULL;
 
 // What GetLastInputInfo reported the last time the watchdog looked
 DWORD g_lastCheckedInput = 0;
@@ -156,14 +164,18 @@ void LoadConfiguration(KeyboardLayoutInfo* info);
 void SaveConfiguration(const KeyboardLayoutInfo* info);
 
 HWND RemoteGetFocus();
+HKL GetCurrentLayout();
 HKL SwitchLayout();
 void SwitchToLayoutNumber(int number);
 void UpdateTrayIcon(BOOL force);
 void UpdateForegroundApp();
 void VerifySwitch();
-void StartSwitchAndConvert();
+void StartSwitchAndConvert(HWND focus);
+void StartConvertIfSelected(HWND focus, HKL source, HKL target);
+void StartCycleCase(HWND focus);
 BOOL InstallHook();
 void CheckHook();
+static void ResetKeyboardShortcuts();
 LRESULT CALLBACK LowLevelHookProc(int nCode, WPARAM wParam, LPARAM lParam);
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -239,7 +251,7 @@ static void SetAutostart(BOOL enable) {
 // Reads the applications Recaps is to keep its hands off. They are stored one
 // registry value per executable name, which makes adding and removing one a
 // single call and needs no parsing.
-static void LoadIgnoredApps() {
+void LoadIgnoredApps() {
     g_ignoredCount = 0;
 
     HKEY hkey;
@@ -263,7 +275,7 @@ static void LoadIgnoredApps() {
 
 ///////////////////////////////////////////////////////////////////////////////
 // Tells whether `app`, an executable name, is one of those we leave alone
-static BOOL IsAppIgnored(const WCHAR* app) {
+BOOL IsAppIgnored(const WCHAR* app) {
     for (UINT i = 0; i < g_ignoredCount; i++) {
         if (_wcsicmp(g_ignored[i], app) == 0) {
             return TRUE;
@@ -274,7 +286,7 @@ static BOOL IsAppIgnored(const WCHAR* app) {
 
 ///////////////////////////////////////////////////////////////////////////////
 // Adds `app` to the list or takes it off again, and saves it
-static void ToggleIgnoredApp(const WCHAR* app) {
+void ToggleIgnoredApp(const WCHAR* app) {
     HKEY hkey;
     if (RegCreateKeyEx(HKEY_CURRENT_USER, IGNORED_KEY, 0, NULL, 0,
             KEY_WRITE, NULL, &hkey, NULL) != ERROR_SUCCESS) {
@@ -329,10 +341,8 @@ static BOOL IsShellWindow(HWND hwnd) {
 // meant to leave it alone.
 //
 // The hook procedure only reads the answer: opening a process to ask for its
-// name takes far longer than a low level hook is allowed to spend. When we
-// cannot tell - while our own menu is up, for one - the previous answer
-// stands, which is also what lets the menu offer the application the user was
-// just working in.
+// name takes far longer than a low level hook is allowed to spend. Keep the
+// last identifiable application separately for the tray menu.
 void UpdateForegroundApp() {
     WCHAR path[MAX_PATH] = L"";
 
@@ -353,18 +363,13 @@ void UpdateForegroundApp() {
         }
     }
 
-    if (path[0] != L'\0') {
-        const WCHAR* name = wcsrchr(path, PATH_SEPARATOR);
-        wcscpy_s(g_foregroundApp, _countof(g_foregroundApp), name ? name + 1 : path);
-
-        // the menu offers the last application that was not the shell
-        if (!IsShellWindow(foreground)) {
-            wcscpy_s(g_menuApp, _countof(g_menuApp), g_foregroundApp);
-        }
+    const WCHAR* separator = wcsrchr(path, PATH_SEPARATOR);
+    const WCHAR* name = separator != NULL ? separator + 1 : path;
+    if (*name != L'\0' && !IsShellWindow(foreground)) {
+        wcscpy_s(g_menuApp, _countof(g_menuApp), name);
     }
 
-    InterlockedExchange(&g_ignoreActive,
-        (g_foregroundApp[0] != L'\0' && IsAppIgnored(g_foregroundApp)) ? 1 : 0);
+    InterlockedExchange(&g_ignoreActive, *name != L'\0' && IsAppIgnored(name));
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -394,6 +399,7 @@ static void SetPaused(BOOL paused) {
     g_paused = paused;
 
     if (paused) {
+        g_switchFocus = NULL;
         if (g_hHook != NULL) {
             UnhookWindowsHookEx(g_hHook);
             g_hHook = NULL;
@@ -467,6 +473,7 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLi
     // Initialize
     SetClipboardWindow(g_hMessageWindow);
     AddTrayIcon(g_hMessageWindow, ID_TRAYICON, APPWM_TRAYICON, IDI_MAINFRAME, TITLE);
+    InitIndicator(hInstance);
     RefreshKeyboardLayouts(&g_keyboardInfo);
     LoadIgnoredApps();
     UpdateForegroundApp();
@@ -508,6 +515,7 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLi
         g_hHook = NULL;
     }
     SaveConfiguration(&g_keyboardInfo);
+    DestroyIndicator();
     RemoveTrayIcon(g_hMessageWindow, ID_TRAYICON);
     DestroyWindow(g_hMessageWindow);
     g_hMessageWindow = NULL;
@@ -529,32 +537,41 @@ LRESULT CALLBACK WindowProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         return 0;
     }
 
+    // The messages the keyboard hook posts. Doing this work here instead of in
+    // the hook procedure keeps the hook fast enough for Windows not to drop it,
+    // and lets it talk to a foreground window that may be busy.
+    if ((uMsg == APPWM_SWITCH_LAYOUT || uMsg == APPWM_SWITCH_AND_CONVERT ||
+            uMsg == APPWM_CYCLE_CASE || uMsg == APPWM_SWITCH_TO_NUMBER) &&
+            (g_paused || g_ignoreActive || (HWND)lParam != RemoteGetFocus())) {
+        return 0;
+    }
+
     switch (uMsg) {
     case APPWM_TRAYICON:
         return OnTrayIcon(hWnd, wParam, lParam);
 
-    // The messages the keyboard hook posts. Doing this work here instead of in
-    // the hook procedure keeps the hook fast enough for Windows not to drop it,
-    // and lets it talk to a foreground window that may be busy.
-    case APPWM_SWITCH_LAYOUT:
+    case APPWM_SWITCH_LAYOUT: {
         RefreshKeyboardLayoutsIfChanged(&g_keyboardInfo);
-        SwitchLayout();
+        HKL from = GetCurrentLayout();
+        HKL to = SwitchLayout();
+        if (to != NULL && from != to) {
+            StartConvertIfSelected((HWND)lParam, from, to);
+        }
         return 0;
+    }
 
     case APPWM_SWITCH_AND_CONVERT:
         RefreshKeyboardLayoutsIfChanged(&g_keyboardInfo);
-        StartSwitchAndConvert();
+        StartSwitchAndConvert((HWND)lParam);
+        return 0;
+
+    case APPWM_CYCLE_CASE:
+        StartCycleCase((HWND)lParam);
         return 0;
 
     case APPWM_SWITCH_TO_NUMBER:
         RefreshKeyboardLayoutsIfChanged(&g_keyboardInfo);
         SwitchToLayoutNumber((int)wParam);
-        return 0;
-
-    // SetTimer wants the window to belong to the calling thread, and the
-    // conversion thread switches layouts too, so the timer is set here
-    case APPWM_VERIFY_SWITCH:
-        SetTimer(hWnd, IDT_SWITCH_VERIFY, SWITCH_VERIFY_DELAY, NULL);
         return 0;
 
     case WM_TIMER:
@@ -607,8 +624,13 @@ int OnTrayIcon(HWND hWnd, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
 
-    switch (lParam) {
+    // In NOTIFYICON_VERSION_4, the event code is in LOWORD(lParam).
+    // Support WM_CONTEXTMENU, NIN_KEYSELECT, and legacy WM_RBUTTONUP.
+    UINT event = LOWORD(lParam);
+    switch (event) {
+    case WM_CONTEXTMENU:
     case WM_RBUTTONUP:
+    case NIN_KEYSELECT:
         // Show the context menu
         ShowPopupMenu(hWnd);
         return 0;
@@ -628,13 +650,31 @@ int OnCommand(HWND hWnd, WORD wID, HWND hCtl) {
         MessageBox(NULL, HELP_MESSAGE, HELP_TITLE, MB_OK | MB_ICONINFORMATION);
     } else if (wID == ID_PAUSE) {
         SetPaused(!g_paused);
+    } else if (wID == ID_CARET_INDICATOR) {
+        g_caretIndicator = !g_caretIndicator;
+        SaveConfiguration(&g_keyboardInfo);
+    } else if (wID == ID_SOUND_FEEDBACK) {
+        g_soundFeedback = !g_soundFeedback;
+        if (g_soundFeedback) {
+            PlaySwitchSound();
+        }
+        SaveConfiguration(&g_keyboardInfo);
     } else if (wID == ID_AUTOSTART) {
         SetAutostart(!IsAutostartEnabled());
+    } else if (wID == ID_AUTOSTART_ADMIN) {
+        BOOL newState = !IsAdminAutostartEnabled();
+        if (SetAdminAutostart(newState)) {
+            if (newState) {
+                SetAutostart(FALSE); // turn off registry run to avoid double execution
+            }
+        }
     } else if (wID == ID_IGNORE_APP) {
         if (g_menuApp[0] != L'\0') {
             ToggleIgnoredApp(g_menuApp);
             UpdateForegroundApp();
         }
+    } else if (wID == ID_MANAGE_IGNORED) {
+        ShowIgnoredAppsDialog(hWnd);
     } else {
         for (UINT i = 0; i < g_keyboardInfo.count; i++) {
             if (g_keyboardInfo.menuIds[i] == wID) {
@@ -662,8 +702,19 @@ BOOL ShowPopupMenu(HWND hWnd) {
 
     InsertMenu(hPop, i++, MF_BYPOSITION | MF_STRING | (g_paused ? MF_CHECKED : 0),
         ID_PAUSE, L"Paused");
+    InsertMenu(hPop, i++, MF_BYPOSITION | MF_STRING | (g_caretIndicator ? MF_CHECKED : 0),
+        ID_CARET_INDICATOR, L"Show Indicator at Caret");
+    InsertMenu(hPop, i++, MF_BYPOSITION | MF_STRING | (g_soundFeedback ? MF_CHECKED : 0),
+        ID_SOUND_FEEDBACK, L"Sound on Switch");
+
+    InsertMenu(hPop, i++, MF_SEPARATOR, 0, NULL);
+
     InsertMenu(hPop, i++, MF_BYPOSITION | MF_STRING | (IsAutostartEnabled() ? MF_CHECKED : 0),
         ID_AUTOSTART, L"Start with Windows");
+    InsertMenu(hPop, i++, MF_BYPOSITION | MF_STRING | (IsAdminAutostartEnabled() ? MF_CHECKED : 0),
+        ID_AUTOSTART_ADMIN, L"Start with Windows (as Administrator)");
+
+    InsertMenu(hPop, i++, MF_SEPARATOR, 0, NULL);
 
     // An entry for whichever application was in front when the menu opened,
     // so that keeping Recaps out of it is one click and needs no dialog and
@@ -674,6 +725,8 @@ BOOL ShowPopupMenu(HWND hWnd) {
         InsertMenu(hPop, i++, MF_BYPOSITION | MF_STRING | (IsAppIgnored(g_menuApp) ? MF_CHECKED : 0),
             ID_IGNORE_APP, caption);
     }
+    InsertMenu(hPop, i++, MF_BYPOSITION | MF_STRING,
+        ID_MANAGE_IGNORED, L"Ignored Applications...");
 
     InsertMenu(hPop, i++, MF_SEPARATOR, 0, NULL);
 
@@ -901,6 +954,19 @@ void LoadConfiguration(KeyboardLayoutInfo* info) {
         }
     }
 
+    // Load indicator and sound settings
+    DWORD val = 1;
+    DWORD type = 0;
+    DWORD len = sizeof(val);
+    if (RegQueryValueEx(hkey, L"CaretIndicator", 0, &type, (BYTE*)&val, &len) == ERROR_SUCCESS && type == REG_DWORD) {
+        g_caretIndicator = (val != 0);
+    }
+    val = 0;
+    len = sizeof(val);
+    if (RegQueryValueEx(hkey, L"SoundFeedback", 0, &type, (BYTE*)&val, &len) == ERROR_SUCCESS && type == REG_DWORD) {
+        g_soundFeedback = (val != 0);
+    }
+
     RegCloseKey(hkey);
 }
 
@@ -911,6 +977,12 @@ void SaveConfiguration(const KeyboardLayoutInfo* info) {
     if (RegCreateKeyEx(HKEY_CURRENT_USER, CONFIG_KEY, 0, NULL, 0, KEY_WRITE, NULL, &hkey, NULL) != ERROR_SUCCESS) {
         return;
     }
+
+    // Save indicator and sound settings
+    DWORD ciVal = g_caretIndicator ? 1 : 0;
+    RegSetValueEx(hkey, L"CaretIndicator", 0, REG_DWORD, (const BYTE*)&ciVal, sizeof(DWORD));
+    DWORD sfVal = g_soundFeedback ? 1 : 0;
+    RegSetValueEx(hkey, L"SoundFeedback", 0, REG_DWORD, (const BYTE*)&sfVal, sizeof(DWORD));
 
     // Save current isUse value for each language
     for (UINT i = 0; i < info->count; i++) {
@@ -1085,11 +1157,26 @@ HKL ChangeInputLanguage(UINT newLanguage) {
     // Both ask for the same layout, so asking twice costs nothing.
     g_switchFrom = GetCurrentLayout();
     g_switchTo = hkl;
+    g_switchFocus = hwnd;
     ActivateLayoutViaTsf(hkl);
     PostMessage(hwnd, WM_INPUTLANGCHANGEREQUEST, 0, (LPARAM)hkl);
 
     // and look in a moment at whether any of that was listened to
-    PostMessage(g_hMessageWindow, APPWM_VERIFY_SWITCH, 0, 0);
+    SetTimer(g_hMessageWindow, IDT_SWITCH_VERIFY, SWITCH_VERIFY_DELAY, NULL);
+
+    if (g_soundFeedback) {
+        PlaySwitchSound();
+    }
+    if (g_caretIndicator) {
+        LANGID language = LOWORD((ULONG_PTR)hkl);
+        LCID locale = MAKELCID(language, SORT_DEFAULT);
+        WCHAR abbreviation[16];
+        if (GetLocaleInfo(locale, LOCALE_SISO639LANGNAME, abbreviation, _countof(abbreviation)) == 0) {
+            wcscpy_s(abbreviation, _countof(abbreviation), L"?");
+        }
+        CharUpperBuff(abbreviation, (DWORD)wcslen(abbreviation));
+        ShowCaretIndicator(abbreviation, GetTrayTextColor() == RGB(255, 255, 255));
+    }
 #ifdef _DEBUG
     PrintDebugString("Language set to %S", g_keyboardInfo.names[g_keyboardInfo.current]);
 #endif
@@ -1118,10 +1205,13 @@ HKL ChangeInputLanguage(UINT newLanguage) {
 void VerifySwitch() {
     HKL target = g_switchTo;
     HKL source = g_switchFrom;
+    HWND focus = g_switchFocus;
     g_switchTo = NULL;
     g_switchFrom = NULL;
+    g_switchFocus = NULL;
 
-    if (target == NULL || source == NULL || target == source) {
+    if (focus == NULL || focus != RemoteGetFocus() || g_paused || g_ignoreActive ||
+            target == NULL || source == NULL || target == source) {
         return;
     }
     if (g_converting) {
@@ -1133,8 +1223,14 @@ void VerifySwitch() {
         return; // it worked, or something else moved it in the meantime
     }
 
-    PrintDebugString("The window ignored the layout change, using the system shortcut");
-    SendSystemLayoutShortcut();
+    // Win+Space advances to the next installed layout. It can only stand in
+    // for a request for a specific layout when these are the two choices.
+    HKL layouts[2];
+    if (GetKeyboardLayoutList(0, NULL) == 2 && GetKeyboardLayoutList(2, layouts) == 2 &&
+            ((layouts[0] == source && layouts[1] == target) ||
+             (layouts[1] == source && layouts[0] == target))) {
+        SendSystemLayoutShortcut(focus);
+    }
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -1147,7 +1243,7 @@ HKL SwitchLayout() {
     HKL currentLayout = GetCurrentLayout();
 
     // Find the current keyboard layout's index
-    UINT currentLanguageIndex = 0;
+    UINT currentLanguageIndex = g_keyboardInfo.count - 1;
     for (UINT i = 0; i < g_keyboardInfo.count; i++) {
         if (g_keyboardInfo.hkls[i] == currentLayout) {
             currentLanguageIndex = i;
@@ -1166,7 +1262,11 @@ HKL SwitchLayout() {
         }
     }
 
-    return found ? ChangeInputLanguage(newLanguage) : NULL;
+    if (!found) {
+        return NULL;
+    }
+    return g_keyboardInfo.hkls[newLanguage] == currentLayout
+        ? currentLayout : ChangeInputLanguage(newLanguage);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -1195,15 +1295,24 @@ void SwitchToLayoutNumber(int number) {
 
 ///////////////////////////////////////////////////////////////////////////////
 // Converts current selection or the entire text to the current keyboard layout
-void SwitchAndConvert(void*) {
+struct ConvertParams {
+    HWND focus;
+    HKL source;
+    HKL target;
+    bool selectionOnly;
+};
+
+static void ConvertThread(void* param) {
+    ConvertParams params = *(ConvertParams*)param;
+    free(param);
     // This thread has no message loop, so it joins the multi threaded
     // apartment, which is what UI Automation wants from a client anyway.
     HRESULT comInitialized = CoInitializeEx(NULL, COINIT_MULTITHREADED);
 
-    HKL sourceLayout = GetCurrentLayout();
-    HKL targetLayout = SwitchLayout();
-    if (targetLayout != NULL) {
-        ConvertSelectedTextInActiveWindow(sourceLayout, targetLayout);
+    if (params.selectionOnly) {
+        ConvertOnlySelectedText(params.focus, params.source, params.target);
+    } else {
+        ConvertSelectedTextInActiveWindow(params.focus, params.source, params.target);
     }
 
     if (SUCCEEDED(comInitialized)) {
@@ -1217,11 +1326,48 @@ void SwitchAndConvert(void*) {
 // that copy and paste the text and has to wait for the other application to
 // react to them. Only one conversion runs at a time: two of them would fight
 // over the clipboard.
-void StartSwitchAndConvert() {
+static void StartConversion(HWND focus, HKL source, HKL target, bool selectionOnly) {
+    if (source != NULL && target != NULL) {
+        ConvertParams* params = (ConvertParams*)malloc(sizeof(ConvertParams));
+        if (params != NULL) {
+            *params = {focus, source, target, selectionOnly};
+            if (_beginthread(ConvertThread, 0, params) != (uintptr_t)(-1)) {
+                return;
+            }
+            free(params);
+        }
+    }
+    InterlockedExchange(&g_converting, 0);
+}
+
+void StartSwitchAndConvert(HWND focus) {
+    if (InterlockedCompareExchange(&g_converting, 1, 0) == 0) {
+        HKL source = GetCurrentLayout();
+        HKL target = SwitchLayout();
+        StartConversion(focus, source, target, false);
+    }
+}
+
+void StartConvertIfSelected(HWND focus, HKL source, HKL target) {
+    if (InterlockedCompareExchange(&g_converting, 1, 0) == 0) {
+        StartConversion(focus, source, target, true);
+    }
+}
+
+static void CycleCaseThread(void* param) {
+    HRESULT comInitialized = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    CycleCaseInActiveWindow((HWND)param);
+    if (SUCCEEDED(comInitialized)) {
+        CoUninitialize();
+    }
+    InterlockedExchange(&g_converting, 0);
+}
+
+void StartCycleCase(HWND focus) {
     if (InterlockedCompareExchange(&g_converting, 1, 0) != 0) {
         return;
     }
-    if (_beginthread(SwitchAndConvert, 0, NULL) == (uintptr_t)(-1)) {
+    if (_beginthread(CycleCaseThread, 0, focus) == (uintptr_t)(-1)) {
         InterlockedExchange(&g_converting, 0);
     }
 }
@@ -1233,6 +1379,7 @@ BOOL InstallHook() {
         return TRUE;
     }
 
+    ResetKeyboardShortcuts();
     g_hHook = SetWindowsHookEx(WH_KEYBOARD_LL, LowLevelHookProc, GetModuleHandle(NULL), 0);
     if (g_hHook == NULL) {
         PrintDebugString("SetWindowsHookEx failed with error %lu", GetLastError());
@@ -1281,115 +1428,158 @@ void CheckHook() {
 }
 
 ///////////////////////////////////////////////////////////////////////////////
-// Checks key state
-BOOL IsKeyPressed(int nVirtKey) {
-    // GetAsyncKeyState, not GetKeyState: inside a low level hook we are after
-    // the physical state of the key, not the state our own message queue has
-    // caught up with.
-    return (GetAsyncKeyState(nVirtKey) & 0x8000) != 0;
+// The asynchronous state of the key currently being reported still reflects
+// its previous state inside this hook. Use the event for that key.
+static bool IsKeyDown(int vk) {
+    return (GetAsyncKeyState(vk) & 0x8000) != 0;
 }
 
-BOOL g_lMenuKeyPressed = FALSE;
-BOOL g_lShiftKeyPressed = FALSE;
-BOOL g_rMenuKeyPressed = FALSE;
-BOOL g_rShiftKeyPressed = FALSE;
+static bool IsModifierDownExcept(DWORD releasedKey) {
+    const int keys[] = {VK_LSHIFT, VK_RSHIFT, VK_LCONTROL, VK_RCONTROL,
+        VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN};
+    for (int vk : keys) {
+        if ((DWORD)vk != releasedKey && IsKeyDown(vk)) {
+            return true;
+        }
+    }
+    return false;
+}
 
-// Set when we swallowed a CapsLock key down, so that we know to swallow the
-// matching key up as well
-BOOL g_capsDownSwallowed = FALSE;
+enum AltShiftKey {
+    LeftAlt = 1,
+    LeftShift = 2,
+    RightAlt = 4,
+    RightShift = 8,
+};
 
-///////////////////////////////////////////////////////////////////////////////
-// Remembers that a key other than Alt and Shift went by while one of them was
-// held down, which is what tells an Alt-Shift layout switch apart from an
-// Alt-Shift-something shortcut
-static void MarkOtherKeyPressed() {
-    if (IsKeyPressed(VK_LMENU)) {
-        g_lMenuKeyPressed = TRUE;
-    }
-    if (IsKeyPressed(VK_LSHIFT)) {
-        g_lShiftKeyPressed = TRUE;
-    }
-    if (IsKeyPressed(VK_RMENU)) {
-        g_rMenuKeyPressed = TRUE;
-    }
-    if (IsKeyPressed(VK_RSHIFT)) {
-        g_rShiftKeyPressed = TRUE;
+static unsigned g_altShiftKeys = 0;
+static bool g_altShiftInterrupted = false;
+static int g_altShiftLayout = -1;
+static HWND g_altShiftFocus = NULL;
+
+enum class CapsPress { Up, Forwarded, Swallowed };
+static CapsPress g_capsPress = CapsPress::Up;
+static UINT g_pendingCapsAction = 0;
+static HWND g_pendingCapsFocus = NULL;
+
+static void ResetKeyboardShortcuts() {
+    g_altShiftKeys = 0;
+    g_altShiftInterrupted = false;
+    g_altShiftLayout = -1;
+    g_altShiftFocus = NULL;
+    g_pendingCapsAction = 0;
+    g_pendingCapsFocus = NULL;
+    g_capsPress = IsKeyDown(VK_CAPITAL) ? CapsPress::Forwarded : CapsPress::Up;
+}
+
+static unsigned GetAltShiftKey(DWORD vk) {
+    switch (vk) {
+    case VK_LMENU: return LeftAlt;
+    case VK_LSHIFT: return LeftShift;
+    case VK_RMENU: return RightAlt;
+    case VK_RSHIFT: return RightShift;
+    default: return 0;
     }
 }
 
-///////////////////////////////////////////////////////////////////////////////
-// A LowLevelHookProc implementation that captures the CapsLock key.
-//
-// Everything in here has to be quick: Windows gives a low level hook procedure
-// only LowLevelHooksTimeout milliseconds to return and silently removes the
-// hook when it is slower, so the work itself is posted to our own window.
-LRESULT CALLBACK LowLevelHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
-    if (nCode < 0) return CallNextHookEx(g_hHook, nCode, wParam, lParam);
+static void TrackAltShift(DWORD vk, bool down) {
+    unsigned key = GetAltShiftKey(vk);
+    if (key == 0) {
+        // With a modifier held, another key identifies a different shortcut.
+        if (g_altShiftKeys != 0) {
+            g_altShiftInterrupted = true;
+        }
+        return;
+    }
 
-    KBDLLHOOKSTRUCT* data = (KBDLLHOOKSTRUCT*)lParam;
-
-    // ignore injected keystrokes
-    if ((data->flags & LLKHF_INJECTED) == 0) {
-        //WM_KEYDOWN WM_KEYUP WM_SYSKEYDOWN WM_SYSKEYUP
-        if (wParam == WM_KEYDOWN) {
-            switch (data->vkCode) {
-            case VK_CAPITAL:
-                if (g_ignoreActive) {
-                    // this application is on the ignore list, so CapsLock
-                    // is simply CapsLock here
-                    break;
-                }
-                if (IsKeyPressed(VK_CONTROL)) {
-                    // Handle Ctrl-CapsLock - switch current layout and convert
-                    // the text in the current field
-                    PostMessage(g_hMessageWindow, APPWM_SWITCH_AND_CONVERT, 0, 0);
-                } else {
-                    // Handle CapsLock - only switch current layout
-                    PostMessage(g_hMessageWindow, APPWM_SWITCH_LAYOUT, 0, 0);
-                }
-                g_capsDownSwallowed = TRUE;
-                return 1; // prevent windows from handling the keystroke
-            default:
-                break;
+    if (down && (g_altShiftKeys & key) == 0) {
+        if (g_altShiftKeys == 0) {
+            g_altShiftFocus = RemoteGetFocus();
+        }
+        g_altShiftKeys |= key;
+        if (g_ignoreActive || IsKeyDown(VK_CONTROL) || IsKeyDown(VK_LWIN) || IsKeyDown(VK_RWIN) ||
+                g_altShiftLayout != -1) {
+            g_altShiftInterrupted = true;
+        }
+        if (g_altShiftKeys == (LeftAlt | LeftShift)) {
+            g_altShiftLayout = 0;
+        } else if (g_altShiftKeys == (RightAlt | RightShift)) {
+            g_altShiftLayout = 1;
+        } else if ((g_altShiftKeys & (LeftAlt | LeftShift)) != 0 &&
+                   (g_altShiftKeys & (RightAlt | RightShift)) != 0) {
+            g_altShiftInterrupted = true;
+        }
+    } else if (!down && (g_altShiftKeys & key) != 0) {
+        g_altShiftKeys &= ~key;
+        if (g_altShiftKeys == 0) {
+            if (!g_altShiftInterrupted && g_altShiftLayout != -1 && g_altShiftFocus != NULL &&
+                    !g_ignoreActive && !IsModifierDownExcept(vk)) {
+                PostMessage(g_hMessageWindow, APPWM_SWITCH_TO_NUMBER, g_altShiftLayout, (LPARAM)g_altShiftFocus);
             }
-        } else if (wParam == WM_KEYUP || wParam == WM_SYSKEYUP) {
-            switch (data->vkCode) {
-            case VK_CAPITAL:
-                MarkOtherKeyPressed();
-                if (g_capsDownSwallowed) {
-                    // we swallowed the key down, so swallow the key up too -
-                    // otherwise applications see a release without a press
-                    g_capsDownSwallowed = FALSE;
-                    return 1;
+            g_altShiftInterrupted = false;
+            g_altShiftLayout = -1;
+            g_altShiftFocus = NULL;
+        }
+    }
+}
+
+static bool HandleCapsLock(bool down) {
+    if (!down) {
+        bool swallowed = g_capsPress == CapsPress::Swallowed;
+        g_capsPress = CapsPress::Up;
+        return swallowed;
+    }
+
+    if (g_capsPress != CapsPress::Up) {
+        return g_capsPress == CapsPress::Swallowed;
+    }
+
+    g_capsPress = CapsPress::Forwarded;
+    if (g_ignoreActive || IsKeyDown(VK_MENU) || IsKeyDown(VK_LWIN) || IsKeyDown(VK_RWIN)) {
+        return false;
+    }
+
+    HWND focus = RemoteGetFocus();
+    if (focus == NULL) {
+        return false;
+    }
+
+    if (IsKeyDown(VK_CONTROL) || IsKeyDown(VK_SHIFT)) {
+        // Let the user release the modifiers before simulating copy/paste.
+        g_pendingCapsAction = IsKeyDown(VK_CONTROL) ? APPWM_SWITCH_AND_CONVERT : APPWM_CYCLE_CASE;
+        g_pendingCapsFocus = focus;
+    } else if (!PostMessage(g_hMessageWindow, APPWM_SWITCH_LAYOUT, 0, (LPARAM)focus)) {
+        return false;
+    }
+
+    g_capsPress = CapsPress::Swallowed;
+    return true;
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// Keep the hook fast: post work to the window and ignore simulated input.
+LRESULT CALLBACK LowLevelHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
+    if (nCode == HC_ACTION) {
+        const auto* data = (const KBDLLHOOKSTRUCT*)lParam;
+        if ((data->flags & LLKHF_INJECTED) == 0) {
+            bool down = wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN;
+            DWORD vk = data->vkCode;
+            TrackAltShift(vk, down);
+
+            if (vk == VK_CAPITAL && HandleCapsLock(down)) {
+                return 1;
+            }
+
+            if (g_pendingCapsAction != 0) {
+                if (down) {
+                    // A different keystroke superseded the pending shortcut.
+                    g_pendingCapsAction = 0;
+                } else if (!IsModifierDownExcept(vk)) {
+                    if (!g_ignoreActive) {
+                        PostMessage(g_hMessageWindow, g_pendingCapsAction, 0, (LPARAM)g_pendingCapsFocus);
+                    }
+                    g_pendingCapsAction = 0;
                 }
-                break;
-            case VK_LMENU:
-                if (!g_ignoreActive && !g_lMenuKeyPressed && IsKeyPressed(VK_LMENU) && IsKeyPressed(VK_LSHIFT) && !IsKeyPressed(VK_CONTROL)) {
-                    PostMessage(g_hMessageWindow, APPWM_SWITCH_TO_NUMBER, 0, 0);
-                }
-                g_lMenuKeyPressed = FALSE;
-                break;
-            case VK_LSHIFT:
-                if (!g_ignoreActive && !g_lShiftKeyPressed && IsKeyPressed(VK_LMENU) && IsKeyPressed(VK_LSHIFT) && !IsKeyPressed(VK_CONTROL)) {
-                    PostMessage(g_hMessageWindow, APPWM_SWITCH_TO_NUMBER, 0, 0);
-                }
-                g_lShiftKeyPressed = FALSE;
-                break;
-            case VK_RMENU:
-                if (!g_ignoreActive && !g_rMenuKeyPressed && IsKeyPressed(VK_RMENU) && IsKeyPressed(VK_RSHIFT) && !IsKeyPressed(VK_CONTROL)) {
-                    PostMessage(g_hMessageWindow, APPWM_SWITCH_TO_NUMBER, 1, 0);
-                }
-                g_rMenuKeyPressed = FALSE;
-                break;
-            case VK_RSHIFT:
-                if (!g_ignoreActive && !g_rShiftKeyPressed && IsKeyPressed(VK_RMENU) && IsKeyPressed(VK_RSHIFT) && !IsKeyPressed(VK_CONTROL)) {
-                    PostMessage(g_hMessageWindow, APPWM_SWITCH_TO_NUMBER, 1, 0);
-                }
-                g_rShiftKeyPressed = FALSE;
-                break;
-            default:
-                MarkOtherKeyPressed();
-                break;
             }
         }
     }

@@ -24,7 +24,14 @@ void SetClipboardWindow(HWND hwnd);
 
 // The main function that converts the current selected text in the active 
 // window from one layout to another.
-void ConvertSelectedTextInActiveWindow(HKL hklSource, HKL hklTarget);
+void ConvertSelectedTextInActiveWindow(HWND focus, HKL hklSource, HKL hklTarget);
+
+// Converts text in the active window only if text is already selected.
+// Does nothing if there is no current selection.
+void ConvertOnlySelectedText(HWND focus, HKL hklSource, HKL hklTarget);
+
+// Cycles the case of selected text (lower -> UPPER -> Title Case) in the active window
+void CycleCaseInActiveWindow(HWND focus);
 
 // Functions to convert UNICODE strings between keyboard layouts
 WCHAR LayoutConvertChar(WCHAR ch, HKL hklSource, HKL hklTarget);
@@ -42,7 +49,6 @@ BOOL SetClipboardText(const WCHAR* text);
 
 // Functions that simulate key presses in the current window
 BOOL SendKey(BYTE vk, BOOL extended);
-BOOL SendKeyCombo(BYTE vkModifier, BYTE vk, BOOL extended);
 
 // Presses the shortcut Windows itself uses to move to the next layout
-BOOL SendSystemLayoutShortcut();
+BOOL SendSystemLayoutShortcut(HWND focus);

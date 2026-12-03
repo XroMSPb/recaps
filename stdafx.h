@@ -27,6 +27,13 @@
 #include <shlwapi.h>
 #include <shellapi.h>
 #include <process.h>
+#include <mmsystem.h>
+#include <commctrl.h>
+#include <commdlg.h>
+#include <math.h>
+
+#pragma comment(lib, "winmm.lib")
+#pragma comment(lib, "comctl32.lib")
 
 //{{AFX_INSERT_LOCATION}}
 // Microsoft Visual C++ will insert additional declarations immediately before the previous line.

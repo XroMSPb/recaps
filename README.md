@@ -5,14 +5,19 @@ This simple program allows you to switch between languages using the mostly-unus
 
 Just press CapsLock and the language will change. You can use Alt-CapsLock if you still need the old CapsLock action - to write a lot of text in capital letters.
 
-If you accidentally typed some text in the wrong layout, Ctrl-CapsLock should fix it.
+If you accidentally typed some text in the wrong layout, Ctrl-CapsLock should fix it (including smart number-row symbol and punctuation conversion). If text is already selected, pressing CapsLock will switch the language and convert the selection automatically.
+
+Pressing Shift-CapsLock cycles the case of the selected text or current field (lower -> UPPER -> Title Case) and fixes accidental inverted CapsLock typing.
 
 If you have more than two languages installed, you can select the ones you want to cycle through if you right click the application's icon.
 
-The tray icon shows the language the active window is using, so you can tell at a glance what typing will produce.
+The tray icon shows the language the active window is using, so you can tell at a glance what typing will produce. When switching layouts, a subtle floating badge briefly appears near your text caret or cursor showing the active language.
 
-The menu on that icon also lets you pause Recaps when CapsLock has to be CapsLock for a while, start it with Windows,
-and leave a particular application alone - handy for a game that uses CapsLock for something of its own.
+The menu on that icon also lets you:
+- Toggle the floating caret indicator and subtle sound feedback on switch.
+- Pause Recaps when CapsLock has to be CapsLock for a while.
+- Start Recaps with Windows normally or as Administrator (via Task Scheduler, allowing it to work inside elevated tools like Windows Terminal, Task Manager, etc. without UAC prompts).
+- Manage ignored applications via a dedicated dialog or quickly ignore the current active application.
 
 Also it improves language switching using Alt-Shift combination: LeftAlt-LeftShift will always switch to the first language installed,
 while RightAlt-RightShift will always switch to the second.
@@ -39,6 +44,9 @@ http://www.gooli.org/
 
 Revision history
 ------------------------------------
+0.10	Fixed repeated CapsLock actions, modifier handling in shortcuts,
+	and case conversion for Cyrillic text.
+
 0.9	Brought up to date for Windows 10 and 11.
 	The tray icon now shows the current language.
 	The layout is also switched through the Text Services
