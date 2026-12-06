@@ -1,6 +1,8 @@
 #include "stdafx.h"
 #include "fixlayouts.h"
+#include "localization.h"
 #include "utils.h"
+#include <ole2.h>
 
 // Cast through ULONG_PTR so that these are well formed on 64-bit builds too
 #define HKL_HEBREW  ((HKL)(ULONG_PTR)0x040D040D)
@@ -22,7 +24,51 @@
 
 // How long the application gets to read the clipboard after we paste,
 // before the previous contents go back on it
-#define PASTE_WAIT 60
+#define PASTE_WAIT 250
+
+struct ClipboardFormat
+{
+	UINT format;
+	HANDLE dataHandle;
+};
+
+struct ClipboardData
+{
+	int count;
+	ClipboardFormat* dataArray;
+	DWORD sequence;
+	LONG keyboardInput;
+	bool modified;
+};
+
+LONG GetKeyboardInputGeneration();
+
+enum TextStatus {
+	TextNotRun, TextRunning, TextFocusChanged, TextClipboardUnavailable,
+	TextInputChanged, TextClipboardChanged, TextNoChange, TextPasteRequested,
+	TextRestoreFailed,
+};
+static volatile LONG g_textStatus = TextNotRun;
+static void SetTextStatus(TextStatus status)
+{
+	InterlockedExchange(&g_textStatus, status);
+}
+
+const WCHAR* GetTextOperationStatus()
+{
+	static constexpr Ui::Phrase labels[] = {
+		{L"No text operation yet.", L"Текст ещё не преобразовывался."},
+		{L"Working.", L"Преобразование выполняется."},
+		{L"Stopped: focus changed.", L"Остановлено: фокус изменился."},
+		{L"Stopped: clipboard could not be backed up.", L"Остановлено: не удалось сохранить буфер обмена."},
+		{L"Stopped: new keyboard input.", L"Остановлено: получен новый ввод с клавиатуры."},
+		{L"Newer clipboard data kept.", L"Сохранено новое содержимое буфера обмена."},
+		{L"No replacement was pasted.", L"Текст не был заменён."},
+		{L"Paste requested.", L"Отправлена команда вставки."},
+		{L"Clipboard restoration failed.", L"Не удалось восстановить буфер обмена."},
+	};
+	return labels[InterlockedCompareExchange(&g_textStatus, 0, 0)].Get();
+}
 
 // The window that owns the clipboard while we work with it
 static HWND g_clipboardWindow = NULL;
@@ -102,7 +148,7 @@ static void ExcludeFromClipboardHistory()
 
 ///////////////////////////////////////////////////////////////////////////////
 // Puts unicode text on the clipboard
-BOOL SetClipboardText(const WCHAR* text)
+static BOOL SetClipboardText(ClipboardData* formats, const WCHAR* text)
 {
 	size_t size = sizeof(WCHAR) * (wcslen(text) + 1);
 	HANDLE handle = GlobalAlloc(GMEM_MOVEABLE, size);
@@ -125,33 +171,43 @@ BOOL SetClipboardText(const WCHAR* text)
 	}
 
 	BOOL result = FALSE;
-	if (EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, handle))
+	bool replaced = false;
+	if (formats->sequence == GetClipboardSequenceNumber() &&
+		formats->keyboardInput == GetKeyboardInputGeneration() && EmptyClipboard())
 	{
-		// the clipboard owns the handle now
-		ExcludeFromClipboardHistory();
-		result = TRUE;
+		formats->modified = true;
+		replaced = true;
+		if (SetClipboardData(CF_UNICODETEXT, handle))
+		{
+			// the clipboard owns the handle now
+			ExcludeFromClipboardHistory();
+			result = TRUE;
+		}
+		formats->sequence = GetClipboardSequenceNumber();
 	}
-	else
+	if (!result)
 	{
-		PrintDebugString("Could not put text on the clipboard, last error %lu", GetLastError());
 		GlobalFree(handle);
 	}
 
 	CloseClipboard();
+	// Windows can synthesize text formats when the writing window closes
+	// the clipboard. Only adopt that sequence while our window is the owner.
+	if (replaced)
+	{
+		DWORD sequence = GetClipboardSequenceNumber();
+		if (GetClipboardOwner() != g_clipboardWindow)
+			return FALSE;
+		formats->sequence = sequence;
+	}
 	return result;
 }
 
 ///////////////////////////////////////////////////////////////////////////////
 // Gets unicode text from the clipboard. 
 // You must free the returned string when you do not need it anymore.
-WCHAR* GetClipboardText()
+static WCHAR* GetOpenClipboardText()
 {
-	if (!IsClipboardFormatAvailable(CF_UNICODETEXT))
-		return NULL;
-
-	if (!OpenClipboardWithRetry())
-		return NULL;
-
 	WCHAR* text = NULL;
 	HANDLE handle = GetClipboardData(CF_UNICODETEXT);
 	if (handle)
@@ -176,29 +232,19 @@ WCHAR* GetClipboardText()
 		}
 	}
 
-	// always close the clipboard: leaving it open would stop every other
-	// application from copying anything
-	CloseClipboard();
 	return text;
 }
 
 ///////////////////////////////////////////////////////////////////////////////
 // Tells whether a clipboard format can be copied aside and put back later.
 //
-// Only formats whose data is a memory block can. The others are handles the
-// application that copied them owns (bitmaps, palettes, metafiles), or are
-// rendered on demand by that application, and duplicating the handle would
-// hand the clipboard something that is about to be freed.
+// Display-only and private formats can depend on the original owner.
 static BOOL IsRestorableClipboardFormat(UINT format)
 {
 	switch (format)
 	{
-	case CF_BITMAP:
 	case CF_DSPBITMAP:
-	case CF_PALETTE:
-	case CF_METAFILEPICT:
 	case CF_DSPMETAFILEPICT:
-	case CF_ENHMETAFILE:
 	case CF_DSPENHMETAFILE:
 	case CF_OWNERDISPLAY:
 		return FALSE;
@@ -208,27 +254,67 @@ static BOOL IsRestorableClipboardFormat(UINT format)
 
 	if (format >= CF_PRIVATEFIRST && format <= CF_PRIVATELAST)
 		return FALSE;
-	if (format >= CF_GDIOBJFIRST && format <= CF_GDIOBJLAST)
-		return FALSE;
-
 	return TRUE;
+}
+
+static HANDLE CopyClipboardFormat(UINT format, HANDLE source)
+{
+	if (!source)
+		return NULL;
+	switch (format)
+	{
+	case CF_BITMAP:
+	case CF_PALETTE:
+	case CF_METAFILEPICT:
+		return OleDuplicateData(source, (CLIPFORMAT)format, GMEM_MOVEABLE);
+	case CF_ENHMETAFILE:
+		return CopyEnhMetaFile((HENHMETAFILE)source, NULL);
+	default:
+		return GlobalSize(source) ? OleDuplicateData(source, (CLIPFORMAT)format, GMEM_MOVEABLE) : NULL;
+	}
+}
+
+static void FreeClipboardFormat(const ClipboardFormat& format)
+{
+	switch (format.format)
+	{
+	case CF_BITMAP:
+	case CF_PALETTE:
+		DeleteObject((HGDIOBJ)format.dataHandle);
+		return;
+	case CF_ENHMETAFILE:
+		DeleteEnhMetaFile((HENHMETAFILE)format.dataHandle);
+		return;
+	case CF_METAFILEPICT:
+		if (auto* pict = (const METAFILEPICT*)GlobalLock(format.dataHandle))
+		{
+			DeleteMetaFile(pict->hMF);
+			GlobalUnlock(format.dataHandle);
+		}
+		break;
+	}
+	GlobalFree(format.dataHandle);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
 // Stores the clipboard data in all the formats we can put back in `formats`.
 // You must call FreeClipboardData on `formats` when it is no longer needed.
-BOOL StoreClipboardData(ClipboardData* formats)
+static void FreeClipboardData(ClipboardData* formats);
+
+static BOOL StoreClipboardData(ClipboardData* formats)
 {
 	ZeroMemory(formats, sizeof(*formats));
 
 	if (!OpenClipboardWithRetry())
 		return FALSE;
 
+	formats->keyboardInput = GetKeyboardInputGeneration();
 	int maxFormats = CountClipboardFormats();
 	if (maxFormats <= 0)
 	{
 		// the clipboard is empty - there is nothing to remember, but putting
 		// it back later still means emptying it
+		formats->sequence = GetClipboardSequenceNumber();
 		CloseClipboard();
 		return TRUE;
 	}
@@ -241,52 +327,51 @@ BOOL StoreClipboardData(ClipboardData* formats)
 	}
 	ZeroMemory(formats->dataArray, sizeof(ClipboardFormat) * maxFormats);
 
+	SetLastError(ERROR_SUCCESS);
 	UINT format = EnumClipboardFormats(0);
 	while (format != 0 && formats->count < maxFormats)
 	{
-		if (IsRestorableClipboardFormat(format))
-		{
-			HANDLE dataHandle = GetClipboardData(format);
-			SIZE_T size = dataHandle ? GlobalSize(dataHandle) : 0;
-			const void* source = size ? GlobalLock(dataHandle) : NULL;
-			if (source)
-			{
-				HANDLE copy = GlobalAlloc(GMEM_MOVEABLE, size);
-				void* dest = copy ? GlobalLock(copy) : NULL;
-				if (dest)
-				{
-					CopyMemory(dest, source, size);
-					GlobalUnlock(copy);
-					formats->dataArray[formats->count].format = format;
-					formats->dataArray[formats->count].dataHandle = copy;
-					formats->count++;
-				}
-				else if (copy)
-				{
-					GlobalFree(copy);
-				}
-				GlobalUnlock(dataHandle);
-			}
-		}
+		if (!IsRestorableClipboardFormat(format))
+			break;
+		HANDLE copy = CopyClipboardFormat(format, GetClipboardData(format));
+		if (!copy)
+			break;
+		formats->dataArray[formats->count++] = {format, copy};
 
-		// next format
+		SetLastError(ERROR_SUCCESS);
 		format = EnumClipboardFormats(format);
 	}
 
+	BOOL complete = format == 0 && GetLastError() == ERROR_SUCCESS && formats->count == maxFormats;
+	formats->sequence = GetClipboardSequenceNumber();
 	CloseClipboard();
-	return TRUE;
+	if (!complete)
+		FreeClipboardData(formats);
+	return complete;
 }
 
 ///////////////////////////////////////////////////////////////////////////////
 // Restores the data in the clipboard from `formats` that was generated by
 // StoreClipboardData. Every handle the clipboard accepts becomes its property
 // and is dropped from `formats`.
-BOOL RestoreClipboardData(ClipboardData* formats)
+static BOOL RestoreClipboardData(ClipboardData* formats)
 {
+	if (!formats->modified)
+		return TRUE;
 	if (!OpenClipboardWithRetry())
 		return FALSE;
 
-	BOOL result = EmptyClipboard();
+	if (formats->sequence != GetClipboardSequenceNumber())
+	{
+		CloseClipboard();
+		return TRUE; // a newer copy belongs to the user or another application
+	}
+	if (!EmptyClipboard())
+	{
+		CloseClipboard();
+		return FALSE;
+	}
+	BOOL result = TRUE;
 	for (int i = 0; i < formats->count; i++)
 	{
 		if (!formats->dataArray[i].dataHandle)
@@ -305,14 +390,14 @@ BOOL RestoreClipboardData(ClipboardData* formats)
 ///////////////////////////////////////////////////////////////////////////////
 // Frees `formats` allocated by StoreClipboardData, along with any handle the
 // clipboard did not take over
-void FreeClipboardData(ClipboardData* formats)
+static void FreeClipboardData(ClipboardData* formats)
 {
 	if (formats->dataArray)
 	{
 		for (int i = 0; i < formats->count; i++)
 		{
 			if (formats->dataArray[i].dataHandle)
-				GlobalFree(formats->dataArray[i].dataHandle);
+				FreeClipboardFormat(formats->dataArray[i]);
 		}
 		free(formats->dataArray);
 	}
@@ -417,30 +502,70 @@ static BOOL SendKeyCombo(HWND focus, BYTE modifier, BYTE vk, BOOL extended = FAL
 static BOOL SelectSuffix(HWND focus, size_t length);
 
 ///////////////////////////////////////////////////////////////////////////////
-// Puts `dummy` on the clipboard, asks the active window to copy its selection
-// over it and returns what we got, or NULL when nothing was copied.
-//
-// Comparing against a string we put there ourselves is how we find out whether
-// anything was selected at all. EM_GETSEL, which this used to ask the focused
-// control, cannot tell us: the pointers it writes through mean nothing in
-// another process.
-static WCHAR* CopySelectedText(HWND focus, const WCHAR* dummy)
+static bool ClipboardOperationCurrent(const ClipboardData* formats)
 {
-	if (!SetClipboardText(dummy))
-		return NULL;
+	return formats->keyboardInput == GetKeyboardInputGeneration() &&
+		formats->sequence == GetClipboardSequenceNumber();
+}
 
-	// copy the selected text by simulating Ctrl-C
-	if (!SendKeyCombo(focus, VK_LCONTROL, 'C'))
+static bool PasteText(HWND focus, ClipboardData* formats, const WCHAR* text)
+{
+	if (focus != RemoteGetFocus() || !SetClipboardText(formats, text) ||
+		!ClipboardOperationCurrent(formats) || !SendKeyCombo(focus, VK_LCONTROL, 'V'))
+		return false;
+	Sleep(PASTE_WAIT);
+	return true;
+}
+
+static void FinishTextOperation(HWND focus, ClipboardData* formats, bool pasteRequested)
+{
+	TextStatus status = pasteRequested ? TextPasteRequested : TextNoChange;
+	if (formats->sequence != GetClipboardSequenceNumber())
+		status = TextClipboardChanged;
+	else if (!pasteRequested && focus != RemoteGetFocus())
+		status = TextFocusChanged;
+	else if (!pasteRequested && formats->keyboardInput != GetKeyboardInputGeneration())
+		status = TextInputChanged;
+	if (!RestoreClipboardData(formats))
+		status = TextRestoreFailed;
+	FreeClipboardData(formats);
+	SetTextStatus(status);
+}
+
+// Accept clipboard data from the target of our Ctrl+C while the user is still
+// in the same control and has not started typing a new command.
+static WCHAR* CopySelectedText(HWND focus, ClipboardData* formats)
+{
+	DWORD targetProcess = 0;
+	if (!GetWindowThreadProcessId(focus, &targetProcess) ||
+		!ClipboardOperationCurrent(formats) || !SendKeyCombo(focus, VK_LCONTROL, 'C'))
 		return NULL;
 
 	for (int i = 0; i < COPY_ATTEMPTS; i++)
 	{
 		Sleep(COPY_WAIT);
-
-		WCHAR* text = GetClipboardText();
-		if (text && wcscmp(text, dummy) != 0)
+		if (formats->keyboardInput != GetKeyboardInputGeneration() || focus != RemoteGetFocus())
+			return NULL;
+		if (formats->sequence == GetClipboardSequenceNumber() || !OpenClipboardWithRetry())
+			continue;
+		DWORD ownerProcess = 0;
+		HWND owner = GetClipboardOwner();
+		if (owner)
+			GetWindowThreadProcessId(owner, &ownerProcess);
+		if (formats->sequence == GetClipboardSequenceNumber() || ownerProcess != targetProcess)
+		{
+			CloseClipboard();
+			return NULL;
+		}
+		WCHAR* text = GetOpenClipboardText();
+		if (text && formats->keyboardInput == GetKeyboardInputGeneration() && focus == RemoteGetFocus())
+		{
+			formats->sequence = GetClipboardSequenceNumber();
+			formats->modified = true;
+			CloseClipboard();
 			return text;
-
+		}
+		CloseClipboard();
 		free(text);
 	}
 
@@ -467,20 +592,20 @@ static const WCHAR* LastWordStart(const WCHAR* text)
 	return start;
 }
 
-static WCHAR* ReadSelection(HWND focus, IUIAutomation* automation, const WCHAR* dummy,
+static WCHAR* ReadSelection(HWND focus, IUIAutomation* automation, ClipboardData* formats,
 	const WCHAR* expected = NULL)
 {
 	WCHAR* text = automation ? WaitForSelection(automation, expected) : NULL;
 	if (!text)
-		text = CopySelectedText(focus, dummy);
+		text = CopySelectedText(focus, formats);
 	return text;
 }
 
-static WCHAR* SelectLastWord(HWND focus, IUIAutomation* automation, const WCHAR* dummy)
+static WCHAR* SelectLastWord(HWND focus, IUIAutomation* automation, ClipboardData* formats)
 {
-	if (!SendKeyCombo(focus, VK_LSHIFT, VK_HOME, TRUE))
+	if (!ClipboardOperationCurrent(formats) || !SendKeyCombo(focus, VK_LSHIFT, VK_HOME, TRUE))
 		return NULL;
-	WCHAR* prefix = ReadSelection(focus, automation, dummy);
+	WCHAR* prefix = ReadSelection(focus, automation, formats);
 	if (!prefix)
 		return NULL;
 
@@ -489,9 +614,9 @@ static WCHAR* SelectLastWord(HWND focus, IUIAutomation* automation, const WCHAR*
 		return prefix;
 
 	WCHAR* selected = NULL;
-	if (word && SelectSuffix(focus, wcslen(word)))
+	if (word && ClipboardOperationCurrent(formats) && SelectSuffix(focus, wcslen(word)))
 	{
-		selected = ReadSelection(focus, automation, dummy, word);
+		selected = ReadSelection(focus, automation, formats, word);
 		// Different editors move by different character units. Verify the
 		// selection before pasting so adjacent text cannot be replaced.
 		if (selected && wcscmp(selected, word) == 0)
@@ -500,7 +625,8 @@ static WCHAR* SelectLastWord(HWND focus, IUIAutomation* automation, const WCHAR*
 			return selected;
 		}
 	}
-	SendKeyCombo(focus, 0, VK_RIGHT, TRUE);
+	if (formats->keyboardInput == GetKeyboardInputGeneration())
+		SendKeyCombo(focus, 0, VK_RIGHT, TRUE);
 	free(selected);
 	free(prefix);
 	return NULL;
@@ -512,15 +638,18 @@ static WCHAR* SelectLastWord(HWND focus, IUIAutomation* automation, const WCHAR*
 void ConvertSelectedTextInActiveWindow(HWND focus, HKL hklSource, HKL hklTarget, bool correctLastWord)
 {
 	if (focus != RemoteGetFocus())
+	{
+		SetTextStatus(TextFocusChanged);
 		return;
-
-	const WCHAR dummy[] = L"__RECAPS__";
+	}
+	SetTextStatus(TextRunning);
 
 	// store previous clipboard data. if we cannot, we leave the clipboard
 	// alone rather than destroy what the user had on it.
 	ClipboardData prevClipboardData;
 	if (!StoreClipboardData(&prevClipboardData))
 	{
+		SetTextStatus(TextClipboardUnavailable);
 		PrintDebugString("Could not store the clipboard, giving up on the conversion");
 		return;
 	}
@@ -539,14 +668,14 @@ void ConvertSelectedTextInActiveWindow(HWND focus, HKL hklSource, HKL hklTarget,
 	if (correctLastWord && sourceText == NULL)
 	{
 		if (!selectionKnown)
-			sourceText = CopySelectedText(focus, dummy);
+			sourceText = CopySelectedText(focus, &prevClipboardData);
 		if (sourceText == NULL)
 		{
-			sourceText = SelectLastWord(focus, automation, dummy);
+			sourceText = SelectLastWord(focus, automation, &prevClipboardData);
 			selectedLastWord = sourceText != NULL;
 		}
 	}
-	else if (selectionKnown && sourceText == NULL)
+	else if (selectionKnown && sourceText == NULL && ClipboardOperationCurrent(&prevClipboardData))
 	{
 		// Nothing is selected, so there is nothing to convert yet. In a field -
 		// a search box, an address bar - taking all of it is what the user
@@ -570,13 +699,13 @@ void ConvertSelectedTextInActiveWindow(HWND focus, HKL hklSource, HKL hklTarget,
 	if (sourceText == NULL && !correctLastWord)
 	{
 		// the application does not tell us, so go through the clipboard
-		sourceText = CopySelectedText(focus, dummy);
-		if (!sourceText && !isDocument)
+		sourceText = CopySelectedText(focus, &prevClipboardData);
+		if (!sourceText && !isDocument && ClipboardOperationCurrent(&prevClipboardData))
 		{
 			// nothing was selected: select the whole field and try again. Never
 			// in a document, where that would mean the whole text.
 			if (SendKeyCombo(focus, VK_LCONTROL, 'A'))
-				sourceText = CopySelectedText(focus, dummy);
+				sourceText = CopySelectedText(focus, &prevClipboardData);
 		}
 	}
 
@@ -595,28 +724,18 @@ void ConvertSelectedTextInActiveWindow(HWND focus, HKL hklSource, HKL hklTarget,
 				hklSource = hklDetected;
 
 			// convert the text between layouts and put it on the clipboard
-			if (LayoutConvertString(sourceText, targetText, length + 1, hklSource, hklTarget) &&
-				SetClipboardText(targetText))
-			{
-				// simulate Ctrl-V to paste the text, replacing the previous text
-				if (SendKeyCombo(focus, VK_LCONTROL, 'V'))
-				{
-					pasted = true;
-					Sleep(PASTE_WAIT);
-				}
-			}
+			if (LayoutConvertString(sourceText, targetText, length + 1, hklSource, hklTarget))
+				pasted = PasteText(focus, &prevClipboardData, targetText);
 
 			free(targetText);
 		}
 	}
-	if (sourceText && selectedLastWord && !pasted)
+	if (sourceText && selectedLastWord && !pasted &&
+		prevClipboardData.keyboardInput == GetKeyboardInputGeneration())
 		SendKeyCombo(focus, 0, VK_RIGHT, TRUE);
 	free(sourceText);
 
-	// always restore the original clipboard data, even when nothing was
-	// converted: our dummy string must not be left on the clipboard
-	RestoreClipboardData(&prevClipboardData);
-	FreeClipboardData(&prevClipboardData);
+	FinishTextOperation(focus, &prevClipboardData, pasted);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -624,6 +743,7 @@ void ConvertSelectedTextInActiveWindow(HWND focus, HKL hklSource, HKL hklTarget,
 // Does nothing and avoids touching the clipboard if no selection is found.
 void ConvertOnlySelectedText(HWND focus, HKL hklSource, HKL hklTarget)
 {
+	SetTextStatus(focus == RemoteGetFocus() ? TextNoChange : TextFocusChanged);
 	if (focus != RemoteGetFocus() || hklSource == NULL || hklTarget == NULL || hklSource == hklTarget)
 		return;
 
@@ -644,10 +764,12 @@ void ConvertOnlySelectedText(HWND focus, HKL hklSource, HKL hklTarget)
 		ClipboardData prevClipboardData;
 		if (!StoreClipboardData(&prevClipboardData))
 		{
+			SetTextStatus(TextClipboardUnavailable);
 			free(sourceText);
 			return;
 		}
 
+		bool pasted = false;
 		size_t length = wcslen(sourceText);
 		WCHAR* targetText = (WCHAR*)malloc(sizeof(WCHAR) * (length + 1));
 		if (targetText)
@@ -657,18 +779,13 @@ void ConvertOnlySelectedText(HWND focus, HKL hklSource, HKL hklTarget)
 			if (matches == 1)
 				hklSource = hklDetected;
 
-			if (LayoutConvertString(sourceText, targetText, length + 1, hklSource, hklTarget) &&
-				SetClipboardText(targetText))
-			{
-				if (SendKeyCombo(focus, VK_LCONTROL, 'V'))
-					Sleep(PASTE_WAIT);
-			}
+			if (LayoutConvertString(sourceText, targetText, length + 1, hklSource, hklTarget))
+				pasted = PasteText(focus, &prevClipboardData, targetText);
 
 			free(targetText);
 		}
 
-		RestoreClipboardData(&prevClipboardData);
-		FreeClipboardData(&prevClipboardData);
+		FinishTextOperation(focus, &prevClipboardData, pasted);
 		free(sourceText);
 	}
 	else if (sourceText != NULL)
@@ -782,13 +899,18 @@ static void CycleStringCase(const WCHAR* src, WCHAR* dst, size_t size)
 void CycleCaseInActiveWindow(HWND focus)
 {
 	if (focus != RemoteGetFocus())
+	{
+		SetTextStatus(TextFocusChanged);
 		return;
-
-	const WCHAR dummy[] = L"__RECAPS__";
+	}
+	SetTextStatus(TextRunning);
 
 	ClipboardData prevClipboardData;
 	if (!StoreClipboardData(&prevClipboardData))
+	{
+		SetTextStatus(TextClipboardUnavailable);
 		return;
+	}
 
 	WCHAR* sourceText = NULL;
 	BOOL isDocument = FALSE;
@@ -798,7 +920,7 @@ void CycleCaseInActiveWindow(HWND focus)
 		IID_IUIAutomation, (void**)&automation);
 
 	BOOL selectionKnown = GetSelectedTextFromFocus(automation, &sourceText, &isDocument);
-	if (selectionKnown && sourceText == NULL)
+	if (selectionKnown && sourceText == NULL && ClipboardOperationCurrent(&prevClipboardData))
 	{
 		BOOL selected = isDocument
 			? SendKeyCombo(focus, VK_LSHIFT, VK_HOME, TRUE)
@@ -812,14 +934,15 @@ void CycleCaseInActiveWindow(HWND focus)
 
 	if (sourceText == NULL)
 	{
-		sourceText = CopySelectedText(focus, dummy);
-		if (!sourceText && !isDocument)
+		sourceText = CopySelectedText(focus, &prevClipboardData);
+		if (!sourceText && !isDocument && ClipboardOperationCurrent(&prevClipboardData))
 		{
 			if (SendKeyCombo(focus, VK_LCONTROL, 'A'))
-				sourceText = CopySelectedText(focus, dummy);
+				sourceText = CopySelectedText(focus, &prevClipboardData);
 		}
 	}
 
+	bool pasted = false;
 	if (sourceText)
 	{
 		size_t length = wcslen(sourceText);
@@ -827,18 +950,14 @@ void CycleCaseInActiveWindow(HWND focus)
 		if (targetText)
 		{
 			CycleStringCase(sourceText, targetText, length + 1);
-			if (wcscmp(sourceText, targetText) != 0 && SetClipboardText(targetText))
-			{
-				if (SendKeyCombo(focus, VK_LCONTROL, 'V'))
-					Sleep(PASTE_WAIT);
-			}
+			if (wcscmp(sourceText, targetText) != 0)
+				pasted = PasteText(focus, &prevClipboardData, targetText);
 			free(targetText);
 		}
 		free(sourceText);
 	}
 
-	RestoreClipboardData(&prevClipboardData);
-	FreeClipboardData(&prevClipboardData);
+	FinishTextOperation(focus, &prevClipboardData, pasted);
 }
 
 static inline BOOL IsCyrillicLayout(HKL hkl)

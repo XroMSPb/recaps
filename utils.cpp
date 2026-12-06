@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "localization.h"
 
 #define BUFSIZE 2048
 
@@ -7,6 +8,7 @@
 void ShowError(const WCHAR* message)
 {
 	WCHAR buffer[BUFSIZE];
+	DWORD error = GetLastError();
 
 	LPWSTR errMessage = NULL;
 	DWORD errMessageLength = FormatMessage( 
@@ -14,8 +16,9 @@ void ShowError(const WCHAR* message)
 		FORMAT_MESSAGE_FROM_SYSTEM | 
 		FORMAT_MESSAGE_IGNORE_INSERTS,
 		NULL,
-		GetLastError(),
-		MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+		error,
+		Ui::IsRussian() ? MAKELANGID(LANG_RUSSIAN, SUBLANG_DEFAULT)
+			: MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US),
 		(LPTSTR)&errMessage,
 		0,
 		NULL 
@@ -28,11 +31,11 @@ void ShowError(const WCHAR* message)
 	// what it gave us when it actually gave us something
 	if (errMessageLength != 0 && errMessage != NULL)
 	{
-		wcscat_s(buffer, BUFSIZE, L"\n\nError : ");
+		wcscat_s(buffer, BUFSIZE, Ui::Text(L"\n\nError: ", L"\n\nОшибка: "));
 		wcscat_s(buffer, BUFSIZE, errMessage);
 	}
 
-	MessageBox(NULL, buffer, L"Recaps Error", MB_OK | MB_ICONINFORMATION);
+	MessageBox(NULL, buffer, Ui::Text(L"Recaps Error", L"Ошибка Recaps"), MB_OK | MB_ICONINFORMATION);
 
 	if (errMessage != NULL)
 		LocalFree(errMessage);

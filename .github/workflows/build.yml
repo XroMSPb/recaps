@@ -27,6 +27,11 @@ jobs:
       - name: Build
         run: msbuild recaps.sln /t:Rebuild /p:Configuration=Release /p:Platform=${{ matrix.platform }} /v:minimal /nologo
 
+      - name: Check shortcut and clipboard regressions
+        if: matrix.platform != 'ARM64'
+        shell: pwsh
+        run: ./tests/run.ps1 -Platform ${{ matrix.platform }}
+
       # Signing is off until a certificate is available. Without one SmartScreen
       # warns on every download, and a program that installs a global keyboard
       # hook is exactly what an antivirus looks at twice, so this is worth

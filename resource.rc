@@ -30,37 +30,39 @@ EXSTYLE WS_EX_CONTROLPARENT
 CAPTION "Recaps Settings"
 FONT 9, "Segoe UI"
 BEGIN
-    GROUPBOX        "Keyboard shortcuts", -1, 7, 7, 193, 139
-    LTEXT           "Switch layout", -1, 14, 21, 64, 10
+    GROUPBOX        "Keyboard shortcuts", IDC_SHORTCUT_GROUP, 7, 7, 193, 139
+    LTEXT           "Switch layout", IDC_SWITCH_LABEL, 14, 21, 63, 10
     COMBOBOX        IDC_SWITCH_MODIFIERS, 77, 18, 63, 105, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
     COMBOBOX        IDC_SWITCH_KEY, 144, 18, 49, 121, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
-    LTEXT           "Correct layout", -1, 14, 39, 64, 10
+    LTEXT           "Correct layout", IDC_CORRECT_LABEL, 14, 39, 63, 10
     COMBOBOX        IDC_CORRECT_MODIFIERS, 77, 36, 63, 105, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
     COMBOBOX        IDC_CORRECT_KEY, 144, 36, 49, 121, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
-    LTEXT           "Cycle text case", -1, 14, 57, 64, 10
+    LTEXT           "Cycle text case", IDC_CASE_LABEL, 14, 57, 63, 10
     COMBOBOX        IDC_CASE_MODIFIERS, 77, 54, 63, 105, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
     COMBOBOX        IDC_CASE_KEY, 144, 54, 49, 121, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
     CONTROL         "Convert selected text when switching", IDC_CONVERT_SELECTION, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 14, 74, 175, 12
     CONTROL         "Correct the last word", IDC_CORRECT_WORD, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 14, 89, 175, 12
-    LTEXT           "Applies to Correct layout when there is no selection.", -1, 25, 102, 168, 17
+    LTEXT           "Applies to Correct layout when there is no selection.", IDC_WORD_HINT, 25, 102, 168, 19
     PUSHBUTTON      "Restore default shortcuts", IDC_SHORTCUT_DEFAULTS, 14, 123, 108, 15
-    GROUPBOX        "Keyboard layouts", -1, 207, 7, 193, 139
+    GROUPBOX        "Keyboard layouts", IDC_LAYOUT_GROUP, 207, 7, 193, 139
     LISTBOX         IDC_LAYOUTS, 214, 18, 123, 62, LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_BORDER | WS_VSCROLL | WS_TABSTOP
     PUSHBUTTON      "Move up", IDC_LAYOUT_UP, 342, 18, 51, 15
     PUSHBUTTON      "Move down", IDC_LAYOUT_DOWN, 342, 37, 51, 15
     CONTROL         "Include in cycle", IDC_LAYOUT_ENABLED, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 214, 83, 177, 12
-    LTEXT           "Left Alt+Shift", -1, 214, 102, 62, 10
+    LTEXT           "Left Alt+Shift", IDC_LEFT_LABEL, 214, 102, 62, 10
     COMBOBOX        IDC_LEFT_LAYOUT, 278, 99, 115, 115, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
-    LTEXT           "Right Alt+Shift", -1, 214, 122, 62, 10
+    LTEXT           "Right Alt+Shift", IDC_RIGHT_LABEL, 214, 122, 62, 10
     COMBOBOX        IDC_RIGHT_LAYOUT, 278, 119, 115, 115, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
-    GROUPBOX        "Ignored applications", -1, 7, 151, 240, 85
+    GROUPBOX        "Ignored applications", IDC_IGNORED_GROUP, 7, 151, 240, 85
     LISTBOX         IDC_IGNORED, 14, 163, 145, 65, LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_BORDER | WS_VSCROLL | WS_TABSTOP
     PUSHBUTTON      "Add application...", IDC_IGNORE_ADD, 164, 163, 76, 15
     PUSHBUTTON      "Add active app", IDC_IGNORE_ACTIVE, 164, 182, 76, 15
     PUSHBUTTON      "Remove", IDC_IGNORE_REMOVE, 164, 201, 76, 15
-    GROUPBOX        "Feedback", -1, 254, 151, 146, 85
+    GROUPBOX        "General", IDC_GENERAL_GROUP, 254, 151, 146, 85
     CONTROL         "Show indicator at caret", IDC_CARET, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 261, 165, 132, 12
     CONTROL         "Play sound on layout switch", IDC_SOUND, "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 261, 184, 132, 12
+    LTEXT           "Interface language", IDC_UI_LANGUAGE_LABEL, 261, 205, 132, 10
+    COMBOBOX        IDC_UI_LANGUAGE, 261, 216, 132, 60, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
     LTEXT           "", IDC_SHORTCUT_STATUS, 7, 242, 283, 21
     DEFPUSHBUTTON   "OK", IDOK, 294, 246, 50, 16
     PUSHBUTTON      "Cancel", IDCANCEL, 350, 246, 50, 16

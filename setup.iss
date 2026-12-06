@@ -1,9 +1,9 @@
-; Inno Setup 6 script for Recaps.
+﻿; Inno Setup 6 script for Recaps.
 ; Build it with: iscc setup.iss
 ; (build.bat does this for you)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.12"
+  #define MyAppVersion "0.14"
 #endif
 #define MyAppName "Recaps"
 #define MyAppPublisher "gooli.org"
@@ -41,6 +41,11 @@ ArchitecturesInstallIn64BitMode=x64compatible arm64
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
+
+[CustomMessages]
+english.CloseRecapsError=Setup could not close the running Recaps process. Please close Recaps before continuing.
+russian.CloseRecapsError=Не удалось завершить работу Recaps. Закройте приложение, чтобы продолжить установку.
 
 [Tasks]
 Name: "startup"; Description: "{cm:AutoStartProgram,{#MyAppName}}"; GroupDescription: "{cm:AutoStartProgramGroupDescription}"
@@ -134,7 +139,7 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   if not StopRecaps() then
-    Result := 'Setup could not close the running Recaps process. Please close Recaps before continuing.'
+    Result := ExpandConstant('{cm:CloseRecapsError}')
   else
     Result := '';
 end;

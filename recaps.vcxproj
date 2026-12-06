@@ -62,6 +62,7 @@
       <WarningLevel>Level4</WarningLevel>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp17</LanguageStandard>
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>stdafx.h</PrecompiledHeaderFile>
@@ -123,6 +124,7 @@
   <ItemGroup>
     <ClInclude Include="fixlayouts.h" />
     <ClInclude Include="indicator.h" />
+    <ClInclude Include="localization.h" />
     <ClInclude Include="resource.h" />
     <ClInclude Include="settings_ui.h" />
     <ClInclude Include="stdafx.h" />

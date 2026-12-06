@@ -32,26 +32,31 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "utils.h"
 #include <algorithm>
 
-#define HELP_MESSAGE \
-    L"Recaps allows you to quickly switch the current\r\n"\
-    L"language using the Capslock key.\r\n"\
-    L"\r\n"\
-    L"Default shortcuts\r\n"\
-    L"Capslock changes the current keyboard language.\r\n"\
-    L"Ctrl-Capslock fixes text you typed in the wrong language.\r\n"\
-    L"Shift-Capslock cycles case of selected text (lower/UPPER/Title).\r\n"\
-    L"Alt-Capslock is the old Capslock that lets you type in CAPITAL.\r\n"\
-    L"\r\n"\
-    L"LeftAlt-LeftShift sets the current language to the first in list\r\n"\
-    L"RightAlt-RightShift sets the current language to the second in list\r\n"\
-    L"Open Settings from the tray icon to change these shortcuts.\r\n"\
-    L"\r\n"\
-    L"http://www.gooli.org/blog/recaps\r\n\r\n"\
-    L"Eli Golovinsky, Israel 2008\r\n"\
-    L"Co-author: XroM\r\n"
+static constexpr Ui::Phrase AboutText{
+    L"Default shortcuts\r\n"
+    L"CapsLock switches the keyboard layout.\r\n"
+    L"Ctrl+CapsLock corrects text typed in the wrong layout.\r\n"
+    L"Shift+CapsLock cycles the case of selected text.\r\n"
+    L"Alt+CapsLock toggles standard Caps Lock.\r\n\r\n"
+    L"Left Alt+Shift selects the first enabled layout.\r\n"
+    L"Right Alt+Shift selects the second enabled layout.\r\n"
+    L"Open Settings from the tray icon to change these shortcuts.\r\n\r\n"
+    L"http://www.gooli.org/blog/recaps\r\n\r\n"
+    L"Eli Golovinsky, Israel 2008\r\n"
+    L"Co-author: XroM",
 
-#define HELP_TITLE \
-    L"Recaps " RECAPS_VERSION_STRW L" - Retake your Capslock!"
+    L"Стандартные сочетания клавиш\r\n"
+    L"CapsLock переключает раскладку клавиатуры.\r\n"
+    L"Ctrl+CapsLock исправляет текст, набранный в другой раскладке.\r\n"
+    L"Shift+CapsLock меняет регистр выделенного текста.\r\n"
+    L"Alt+CapsLock включает или выключает обычный Caps Lock.\r\n\r\n"
+    L"Левые Alt+Shift выбирают первую включённую раскладку.\r\n"
+    L"Правые Alt+Shift выбирают вторую включённую раскладку.\r\n"
+    L"Изменить сочетания можно в настройках через значок в трее.\r\n\r\n"
+    L"http://www.gooli.org/blog/recaps\r\n\r\n"
+    L"Eli Golovinsky, Израиль, 2008\r\n"
+    L"Соавтор: XroM",
+};
 
 // Tray icon constants
 #define ID_TRAYICON          1
@@ -75,6 +80,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #define ID_CARET_INDICATOR   2006
 #define ID_SOUND_FEEDBACK    2007
 #define ID_SETTINGS          2008
+#define ID_DIAGNOSTICS       2009
 // one command per installed language, so they start clear of the rest
 #define ID_LANG              2100
 
@@ -94,6 +100,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #define TITLE L"Recaps"
 
 #define CONFIG_KEY           L"Software\\Recaps"
+#define LANGUAGE_VALUE       L"InterfaceLanguage"
 #define KEYBOARD_LAYOUTS_KEY L"SYSTEM\\CurrentControlSet\\Control\\Keyboard Layouts"
 
 // How often we look at the active window to see which language it is using
@@ -130,6 +137,11 @@ UINT g_uTaskbarCreated = 0;
 // Set while a conversion is in progress, so that two of them never fight over
 // the clipboard.
 volatile LONG g_converting = 0;
+static volatile LONG g_keyboardInputGeneration = 0;
+
+LONG GetKeyboardInputGeneration() {
+    return InterlockedCompareExchange(&g_keyboardInputGeneration, 0, 0);
+}
 
 // The applications Recaps leaves alone, the last application offered by the
 // tray menu, and whether to ignore the foreground window.
@@ -154,6 +166,11 @@ HKL g_shownLayout = NULL;
 HKL g_switchFrom = NULL;
 HKL g_switchTo = NULL;
 HWND g_switchFocus = NULL;
+static LONG g_switchInputGeneration = 0;
+static Ui::Phrase g_lastAction{L"No shortcut yet.", L"Сочетания ещё не использовались."};
+static Ui::Phrase g_layoutStatus{L"No layout request yet.", L"Раскладка ещё не переключалась."};
+static BOOL g_tsfRequested = FALSE;
+static DWORD g_layoutMessageError = ERROR_SUCCESS;
 
 // What GetLastInputInfo reported the last time the watchdog looked
 DWORD g_lastCheckedInput = 0;
@@ -425,6 +442,14 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLi
     UNREFERENCED_PARAMETER(lpCmdLine);
     UNREFERENCED_PARAMETER(nCmdShow);
 
+    DWORD language = 0;
+    DWORD languageSize = sizeof(language);
+    if (RegGetValue(HKEY_CURRENT_USER, CONFIG_KEY, LANGUAGE_VALUE, RRF_RT_REG_DWORD,
+            NULL, &language, &languageSize) == ERROR_SUCCESS) {
+        g_options.language = Ui::DecodeLanguage(language);
+    }
+    Ui::SetLanguage(g_options.language);
+
     // Prevent from two copies of Recaps from running at the same time.
     // CreateMutex only sets ERROR_ALREADY_EXISTS when the mutex was there
     // before us, so clear the last error first and nothing that ran before
@@ -432,7 +457,8 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLi
     SetLastError(ERROR_SUCCESS);
     HANDLE mutex = CreateMutex(NULL, TRUE, MUTEX);
     if (mutex == NULL) {
-        ShowError(L"Recaps could not create its mutex.");
+        ShowError(Ui::Text(L"Recaps could not create its mutex.",
+            L"Не удалось создать блокировку для единственного экземпляра Recaps."));
         return 1;
     }
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -440,13 +466,15 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLi
         WCHAR path[MAX_PATH] = {0};
         if (GetRunningInstancePath(path, _countof(path))) {
             swprintf_s(message, _countof(message),
-                L"Recaps is already running.\n\nThe copy that is running is:\n%s"
-                L"\n\nIts icon is in the notification area - right click it for its menu.",
+                Ui::Text(L"Recaps is already running.\n\nThe copy that is running is:\n%s"
+                    L"\n\nRight-click the icon in the notification area to open its menu.",
+                    L"Recaps уже запущен.\n\nПуть к запущенной копии:\n%s"
+                    L"\n\nЧтобы открыть меню, щёлкните правой кнопкой мыши по значку в области уведомлений."),
                 path);
         } else {
             wcscpy_s(message, _countof(message),
-                L"Recaps is already running.\n\n"
-                L"Its icon is in the notification area - right click it for its menu.");
+                Ui::Text(L"Recaps is already running.\n\nRight-click the icon in the notification area to open its menu.",
+                    L"Recaps уже запущен.\n\nЧтобы открыть меню, щёлкните правой кнопкой мыши по значку в области уведомлений."));
         }
         MessageBox(NULL, message, TITLE, MB_OK | MB_ICONINFORMATION);
         CloseHandle(mutex);
@@ -470,7 +498,7 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLi
     g_hMessageWindow = CreateWindowEx(WS_EX_TOOLWINDOW, WINDOWCLASS_NAME, TITLE,
         WS_POPUP, 0, 0, 0, 0, NULL, NULL, hInstance, NULL);
     if (g_hMessageWindow == NULL) {
-        ShowError(L"Recaps could not create its window.");
+        ShowError(Ui::Text(L"Recaps could not create its window.", L"Не удалось создать окно Recaps."));
         CloseHandle(mutex);
         return 1;
     }
@@ -493,7 +521,8 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLi
 
     // Set hook to capture CapsLock
     if (!InstallHook()) {
-        ShowError(L"Recaps could not install its keyboard hook.");
+        ShowError(Ui::Text(L"Recaps could not install its keyboard hook.",
+            L"Не удалось включить обработку сочетаний клавиш Recaps."));
     }
     SetTimer(g_hMessageWindow, IDT_HOOK_WATCHDOG, HOOK_WATCHDOG_PERIOD, NULL);
     SetTimer(g_hMessageWindow, IDT_LAYOUT_POLL, LAYOUT_POLL_PERIOD, NULL);
@@ -558,6 +587,7 @@ LRESULT CALLBACK WindowProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         return OnTrayIcon(hWnd, wParam, lParam);
 
     case APPWM_SWITCH_LAYOUT: {
+        g_lastAction = {L"Switch layout", L"Смена раскладки"};
         RefreshKeyboardLayoutsIfChanged(&g_keyboardInfo);
         HKL from = GetCurrentLayout();
         HKL to = SwitchLayout();
@@ -568,15 +598,18 @@ LRESULT CALLBACK WindowProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
     }
 
     case APPWM_SWITCH_AND_CONVERT:
+        g_lastAction = {L"Correct layout", L"Исправление раскладки"};
         RefreshKeyboardLayoutsIfChanged(&g_keyboardInfo);
         StartSwitchAndConvert((HWND)lParam);
         return 0;
 
     case APPWM_CYCLE_CASE:
+        g_lastAction = {L"Cycle text case", L"Смена регистра"};
         StartCycleCase((HWND)lParam);
         return 0;
 
     case APPWM_SWITCH_TO_NUMBER:
+        g_lastAction = {L"Select assigned layout", L"Выбор назначенной раскладки"};
         RefreshKeyboardLayoutsIfChanged(&g_keyboardInfo);
         SwitchToAssignedLayout(wParam);
         return 0;
@@ -697,6 +730,7 @@ static void ConfigureRecaps(HWND owner) {
     }
 
     g_options = std::move(settings.options);
+    Ui::SetLanguage(g_options.language);
     const auto previousOrder = std::move(g_layoutOrder);
     g_layoutOrder.clear();
     for (const auto& layout : settings.layouts) {
@@ -718,8 +752,9 @@ static void ConfigureRecaps(HWND owner) {
     ApplyLayoutOrder(&g_keyboardInfo);
     bool saved = SaveConfiguration(&g_keyboardInfo);
     if (!SaveIgnoredApps(settings.ignoredApps) || !saved) {
-        ShowError(L"Recaps could not save all settings.");
+        ShowError(Ui::Text(L"Recaps could not save all settings.", L"Не удалось сохранить все настройки Recaps."));
     }
+    UpdateTrayIcon(TRUE);
 }
 
 int OnCommand(HWND hWnd, WORD wID, HWND hCtl) {
@@ -729,7 +764,8 @@ int OnCommand(HWND hWnd, WORD wID, HWND hCtl) {
     if (wID == ID_EXIT) {
         PostMessage( hWnd, WM_CLOSE, 0, 0 );
     } else if (wID == ID_ABOUT) {
-        MessageBox(NULL, HELP_MESSAGE, HELP_TITLE, MB_OK | MB_ICONINFORMATION);
+        const auto title = std::wstring(Ui::Text(L"About Recaps ", L"О программе Recaps ")) + RECAPS_VERSION_STRW;
+        MessageBox(hWnd, AboutText.Get(), title.c_str(), MB_OK | MB_ICONINFORMATION);
     } else if (wID == ID_PAUSE) {
         SetPaused(!g_paused);
     } else if (wID == ID_CARET_INDICATOR) {
@@ -757,6 +793,15 @@ int OnCommand(HWND hWnd, WORD wID, HWND hCtl) {
         }
     } else if (wID == ID_SETTINGS) {
         ConfigureRecaps(hWnd);
+    } else if (wID == ID_DIAGNOSTICS) {
+        WCHAR summary[768];
+        swprintf_s(summary, Ui::Text(L"Last shortcut: %s\nLayout: %s\nText: %s\n\n"
+                L"TSF accepted last request: %s\nLayout message error: %lu",
+            L"Последнее сочетание: %s\nРаскладка: %s\nТекст: %s\n\n"
+                L"TSF приняла последний запрос: %s\nКод ошибки сообщения о смене раскладки: %lu"),
+            g_lastAction.Get(), g_layoutStatus.Get(), GetTextOperationStatus(),
+            g_tsfRequested ? Ui::Text(L"Yes", L"Да") : Ui::Text(L"No", L"Нет"), g_layoutMessageError);
+        MessageBox(hWnd, summary, Ui::Text(L"Recaps Diagnostics", L"Диагностика Recaps"), MB_OK | MB_ICONINFORMATION);
     } else {
         for (UINT i = 0; i < g_keyboardInfo.count; i++) {
             if (g_keyboardInfo.menuIds[i] == wID) {
@@ -779,22 +824,23 @@ BOOL ShowPopupMenu(HWND hWnd) {
 
     // Create the menu
     HMENU hPop = CreatePopupMenu();
-    InsertMenu(hPop, i++, MF_BYPOSITION | MF_STRING, ID_ABOUT, L"About");
+    InsertMenu(hPop, i++, MF_BYPOSITION | MF_STRING, ID_ABOUT, Ui::Text(L"About", L"О программе"));
     InsertMenu(hPop, i++, MF_SEPARATOR, 0, NULL);
 
     InsertMenu(hPop, i++, MF_BYPOSITION | MF_STRING | (g_paused ? MF_CHECKED : 0),
-        ID_PAUSE, L"Paused");
+        ID_PAUSE, Ui::Text(L"Paused", L"Пауза"));
     InsertMenu(hPop, i++, MF_BYPOSITION | MF_STRING | (g_options.caretIndicator ? MF_CHECKED : 0),
-        ID_CARET_INDICATOR, L"Show Indicator at Caret");
+        ID_CARET_INDICATOR, Ui::Text(L"Show Indicator at Caret", L"Показывать индикатор у курсора"));
     InsertMenu(hPop, i++, MF_BYPOSITION | MF_STRING | (g_options.soundFeedback ? MF_CHECKED : 0),
-        ID_SOUND_FEEDBACK, L"Sound on Switch");
+        ID_SOUND_FEEDBACK, Ui::Text(L"Sound on Switch", L"Звук при смене раскладки"));
 
     InsertMenu(hPop, i++, MF_SEPARATOR, 0, NULL);
 
     InsertMenu(hPop, i++, MF_BYPOSITION | MF_STRING | (IsAutostartEnabled() ? MF_CHECKED : 0),
-        ID_AUTOSTART, L"Start with Windows");
+        ID_AUTOSTART, Ui::Text(L"Start with Windows", L"Запускать вместе с Windows"));
     InsertMenu(hPop, i++, MF_BYPOSITION | MF_STRING | (IsAdminAutostartEnabled() ? MF_CHECKED : 0),
-        ID_AUTOSTART_ADMIN, L"Start with Windows (as Administrator)");
+        ID_AUTOSTART_ADMIN, Ui::Text(L"Start with Windows (as Administrator)",
+            L"Запускать вместе с Windows от имени администратора"));
 
     InsertMenu(hPop, i++, MF_SEPARATOR, 0, NULL);
 
@@ -803,12 +849,13 @@ BOOL ShowPopupMenu(HWND hWnd) {
     // no typing of executable names.
     if (g_menuApp[0] != L'\0') {
         WCHAR caption[MAX_PATH + 32];
-        _snwprintf_s(caption, _countof(caption), _TRUNCATE, L"Ignore %s", g_menuApp);
+        _snwprintf_s(caption, _countof(caption), _TRUNCATE, Ui::Text(L"Ignore %s", L"Добавить %s в исключения"), g_menuApp);
         InsertMenu(hPop, i++, MF_BYPOSITION | MF_STRING | (IsAppIgnored(g_menuApp) ? MF_CHECKED : 0),
             ID_IGNORE_APP, caption);
     }
     InsertMenu(hPop, i++, MF_BYPOSITION | MF_STRING,
-        ID_SETTINGS, L"Settings...");
+        ID_SETTINGS, Ui::Text(L"Settings...", L"Настройки…"));
+    InsertMenu(hPop, i++, MF_BYPOSITION | MF_STRING, ID_DIAGNOSTICS, Ui::Text(L"Diagnostics...", L"Диагностика…"));
 
     InsertMenu(hPop, i++, MF_SEPARATOR, 0, NULL);
 
@@ -824,7 +871,7 @@ BOOL ShowPopupMenu(HWND hWnd) {
     }
 
     InsertMenu(hPop, i++, MF_SEPARATOR, 0, NULL);
-    InsertMenu(hPop, i++, MF_BYPOSITION | MF_STRING, ID_EXIT, L"Exit");
+    InsertMenu(hPop, i++, MF_BYPOSITION | MF_STRING, ID_EXIT, Ui::Text(L"Exit", L"Выход"));
 
     // Show the menu
 
@@ -1130,6 +1177,7 @@ bool SaveConfiguration(const KeyboardLayoutInfo* info) {
     writeDword(L"SoundFeedback", g_options.soundFeedback);
     writeDword(L"ConvertSelectionOnSwitch", g_options.convertSelection);
     writeDword(L"CorrectLastWord", g_options.correctLastWord);
+    writeDword(LANGUAGE_VALUE, (DWORD)g_options.language);
     for (size_t i = 0; i < g_options.shortcuts.size(); i++) {
         const auto& shortcut = g_options.shortcuts[i];
         writeDword(ShortcutValueNames[i], shortcut.key | (shortcut.modifiers << 8));
@@ -1243,7 +1291,7 @@ void UpdateTrayIcon(BOOL force) {
     _snwprintf_s(tooltip, _countof(tooltip), _TRUNCATE, L"Recaps%s%s%s",
         name != NULL ? L" - " : L"",
         name != NULL ? name : L"",
-        g_paused ? L" (paused)" : L"");
+        g_paused ? Ui::Text(L" (paused)", L" (пауза)") : L"");
 
     // grey while paused, so that the icon says at a glance that CapsLock is
     // CapsLock again
@@ -1320,8 +1368,11 @@ HKL ChangeInputLanguage(UINT newLanguage) {
     g_switchFrom = GetCurrentLayout();
     g_switchTo = hkl;
     g_switchFocus = hwnd;
-    ActivateLayoutViaTsf(hkl);
-    PostMessage(hwnd, WM_INPUTLANGCHANGEREQUEST, 0, (LPARAM)hkl);
+    g_switchInputGeneration = GetKeyboardInputGeneration();
+    g_layoutStatus = {L"Switch requested.", L"Запрошена смена раскладки."};
+    g_tsfRequested = ActivateLayoutViaTsf(hkl);
+    g_layoutMessageError = PostMessage(hwnd, WM_INPUTLANGCHANGEREQUEST, 0, (LPARAM)hkl)
+        ? ERROR_SUCCESS : GetLastError();
 
     // and look in a moment at whether any of that was listened to
     SetTimer(g_hMessageWindow, IDT_SWITCH_VERIFY, SWITCH_VERIFY_DELAY, NULL);
@@ -1372,26 +1423,39 @@ void VerifySwitch() {
     g_switchFrom = NULL;
     g_switchFocus = NULL;
 
-    if (focus == NULL || focus != RemoteGetFocus() || g_paused || g_ignoreActive ||
-            target == NULL || source == NULL || target == source) {
+    if (focus == NULL || target == NULL || source == NULL || target == source) {
         return;
     }
-    if (g_converting) {
-        return; // a conversion is busy sending keystrokes of its own
+    if (focus != RemoteGetFocus() || g_paused || g_ignoreActive) {
+        g_layoutStatus = {L"Verification stopped after a focus or mode change.",
+            L"Проверка прервана после смены фокуса или режима."};
+        return;
     }
 
     HKL current = GetCurrentLayout();
-    if (current == target || current != source) {
-        return; // it worked, or something else moved it in the meantime
+    if (current == target) {
+        g_layoutStatus = {L"Target layout confirmed.", L"Нужная раскладка включена."};
+        return;
+    }
+    if (current != source || g_converting || g_switchInputGeneration != GetKeyboardInputGeneration()) {
+        g_layoutStatus = {L"Target not confirmed. Fallback skipped after newer input or during conversion.",
+            L"Смена раскладки не подтверждена. Win+Space пропущено из-за нового ввода или преобразования текста."};
+        return;
     }
 
+    g_layoutStatus = {L"Target not confirmed. Win+Space cannot select it reliably.",
+        L"Смена раскладки не подтверждена. Win+Space может выбрать другую раскладку."};
     // Win+Space advances to the next installed layout. It can only stand in
     // for a request for a specific layout when these are the two choices.
     HKL layouts[2];
     if (GetKeyboardLayoutList(0, NULL) == 2 && GetKeyboardLayoutList(2, layouts) == 2 &&
             ((layouts[0] == source && layouts[1] == target) ||
              (layouts[1] == source && layouts[0] == target))) {
-        SendSystemLayoutShortcut(focus);
+        g_layoutStatus = SendSystemLayoutShortcut(focus)
+            ? Ui::Phrase{L"Target not confirmed. Win+Space requested.",
+                L"Смена раскладки не подтверждена. Отправлено Win+Space."}
+            : Ui::Phrase{L"Target not confirmed. Win+Space input was blocked or modifiers were held.",
+                L"Смена раскладки не подтверждена. Win+Space заблокировано или удерживаются модификаторы."};
     }
 }
 
@@ -1724,12 +1788,14 @@ LRESULT CALLBACK LowLevelHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
         if ((data->flags & LLKHF_INJECTED) == 0) {
             bool down = wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN;
             DWORD vk = data->vkCode;
-
             if (vk < _countof(g_swallowedKeys) && g_swallowedKeys[vk]) {
                 if (!down) {
                     g_swallowedKeys[vk] = false;
                 }
                 return 1;
+            }
+            if (down) {
+                InterlockedIncrement(&g_keyboardInputGeneration);
             }
 
             if (!g_settingsOpen && vk < _countof(g_swallowedKeys)) {

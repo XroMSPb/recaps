@@ -133,12 +133,52 @@ namespace {
 constexpr int KeyControls[] = {IDC_SWITCH_KEY, IDC_CORRECT_KEY, IDC_CASE_KEY};
 constexpr int ModifierControls[] = {IDC_SWITCH_MODIFIERS, IDC_CORRECT_MODIFIERS, IDC_CASE_MODIFIERS};
 constexpr int TargetControls[] = {IDC_LEFT_LAYOUT, IDC_RIGHT_LAYOUT};
-constexpr const WCHAR* ActionNames[] = {L"Switch layout", L"Correct layout", L"Cycle text case"};
+constexpr Ui::Phrase ActionNames[] = {
+    {L"Switch layout", L"Смена раскладки"},
+    {L"Correct layout", L"Исправление раскладки"},
+    {L"Cycle text case", L"Смена регистра"},
+};
 
 struct DialogContext {
     SettingsDialogData& data;
     std::array<std::vector<std::wstring>, 2> targets;
 };
+
+void LocalizeDialog(HWND dialog)
+{
+    if (!Ui::IsRussian())
+        return;
+    SetWindowText(dialog, L"Настройки Recaps");
+    struct Caption { int control; const WCHAR* text; };
+    const Caption captions[] = {
+        {IDC_SHORTCUT_GROUP, L"Сочетания клавиш"},
+        {IDC_SWITCH_LABEL, L"Смена раскладки"},
+        {IDC_CORRECT_LABEL, L"Исправление"},
+        {IDC_CASE_LABEL, L"Смена регистра"},
+        {IDC_CONVERT_SELECTION, L"Исправлять выделение при смене раскладки"},
+        {IDC_CORRECT_WORD, L"Исправление последнего слова"},
+        {IDC_WORD_HINT, L"При исправлении раскладки, если текст не выделен."},
+        {IDC_SHORTCUT_DEFAULTS, L"Сбросить сочетания"},
+        {IDC_LAYOUT_GROUP, L"Раскладки клавиатуры"},
+        {IDC_LAYOUT_UP, L"Выше"},
+        {IDC_LAYOUT_DOWN, L"Ниже"},
+        {IDC_LAYOUT_ENABLED, L"Включить в цикл"},
+        {IDC_LEFT_LABEL, L"Левый Alt+Shift"},
+        {IDC_RIGHT_LABEL, L"Правый Alt+Shift"},
+        {IDC_IGNORED_GROUP, L"Исключения"},
+        {IDC_IGNORE_ADD, L"Добавить…"},
+        {IDC_IGNORE_ACTIVE, L"Добавить активное"},
+        {IDC_IGNORE_REMOVE, L"Удалить"},
+        {IDC_GENERAL_GROUP, L"Общие"},
+        {IDC_CARET, L"Показывать индикатор у курсора"},
+        {IDC_SOUND, L"Звук при смене раскладки"},
+        {IDC_UI_LANGUAGE_LABEL, L"Язык интерфейса"},
+        {IDOK, L"ОК"},
+        {IDCANCEL, L"Отмена"},
+    };
+    for (const auto& caption : captions)
+        SetDlgItemText(dialog, caption.control, caption.text);
+}
 
 void AddChoice(HWND dialog, int control, const WCHAR* label, UINT value)
 {
@@ -182,12 +222,18 @@ bool ReadShortcuts(HWND dialog, std::array<Shortcut, ShortcutCount>& shortcuts)
         EnableWindow(GetDlgItem(dialog, ModifierControls[i]), key != 0);
         if (!IsSupportedShortcut(shortcuts[i]) && error.empty()) {
             error = key == VK_CAPITAL
-                ? L"Alt+CapsLock is reserved for standard Caps Lock."
-                : L"Use Ctrl or Alt with a letter or digit.";
+                ? Ui::Text(L"Alt+CapsLock is reserved for standard Caps Lock.",
+                    L"Alt+CapsLock зарезервировано для обычного CapsLock.")
+                : Ui::Text(L"Use Ctrl or Alt with a letter or digit.",
+                    L"Для букв и цифр добавьте Ctrl или Alt.");
         }
         for (size_t previous = 0; previous < i && error.empty(); previous++) {
             if (SameShortcut(shortcuts[i], shortcuts[previous])) {
-                error = std::wstring(ActionNames[i]) + L" conflicts with " + ActionNames[previous] + L".";
+                WCHAR conflict[240];
+                swprintf_s(conflict, Ui::Text(L"The same shortcut is assigned to %s and %s.",
+                    L"«%s» и «%s» используют одно сочетание."),
+                    ActionNames[i].Get(), ActionNames[previous].Get());
+                error = conflict;
             }
         }
     }
@@ -200,14 +246,14 @@ void FillShortcutChoices(HWND dialog)
 {
     struct ModifierChoice { const WCHAR* name; UINT bits; };
     const ModifierChoice choices[] = {
-        {L"None", 0}, {L"Ctrl", MOD_CONTROL}, {L"Shift", MOD_SHIFT}, {L"Alt", MOD_ALT},
+        {Ui::Text(L"None", L"Нет"), 0}, {L"Ctrl", MOD_CONTROL}, {L"Shift", MOD_SHIFT}, {L"Alt", MOD_ALT},
         {L"Ctrl+Shift", MOD_CONTROL | MOD_SHIFT}, {L"Ctrl+Alt", MOD_CONTROL | MOD_ALT},
         {L"Alt+Shift", MOD_ALT | MOD_SHIFT}, {L"Ctrl+Alt+Shift", MOD_CONTROL | MOD_ALT | MOD_SHIFT},
     };
     for (size_t i = 0; i < ShortcutCount; i++) {
         for (const auto& choice : choices)
             AddChoice(dialog, ModifierControls[i], choice.name, choice.bits);
-        AddChoice(dialog, KeyControls[i], L"Disabled", 0);
+        AddChoice(dialog, KeyControls[i], Ui::Text(L"Disabled", L"Отключено"), 0);
         AddChoice(dialog, KeyControls[i], L"CapsLock", VK_CAPITAL);
         AddChoice(dialog, KeyControls[i], L"Scroll Lock", VK_SCROLL);
         AddChoice(dialog, KeyControls[i], L"Insert", VK_INSERT);
@@ -233,8 +279,9 @@ void FillTargets(HWND dialog, DialogContext& context)
         int control = TargetControls[side];
         auto& targets = context.targets[side];
         const auto& configured = context.data.options.altShiftLayouts[side];
-        AddChoice(dialog, control, side == 0 ? L"First in cycle" : L"Second in cycle", 0);
-        AddChoice(dialog, control, L"Disabled in Recaps", 1);
+        AddChoice(dialog, control, side == 0 ? Ui::Text(L"First in cycle", L"Первая в цикле")
+            : Ui::Text(L"Second in cycle", L"Вторая в цикле"), 0);
+        AddChoice(dialog, control, Ui::Text(L"Disabled in Recaps", L"Отключено в Recaps"), 1);
         targets = {L"", DisabledLayoutShortcut};
         for (const auto& layout : context.data.layouts) {
             AddChoice(dialog, control, layout.name.c_str(), (UINT)targets.size());
@@ -243,7 +290,7 @@ void FillTargets(HWND dialog, DialogContext& context)
         auto selected = std::find(targets.begin(), targets.end(), configured);
         UINT index = (UINT)(selected - targets.begin());
         if (selected == targets.end()) {
-            const auto unavailable = std::wstring(L"Unavailable (") + configured + L")";
+            const auto unavailable = std::wstring(Ui::Text(L"Unavailable (", L"Недоступна (")) + configured + L")";
             AddChoice(dialog, control, unavailable.c_str(), index);
             targets.push_back(configured);
         }
@@ -266,7 +313,7 @@ void ShowLayouts(HWND dialog, const SettingsDialogData& data, LRESULT selected)
 {
     SendDlgItemMessage(dialog, IDC_LAYOUTS, LB_RESETCONTENT, 0, 0);
     for (const auto& layout : data.layouts) {
-        const auto label = std::wstring(layout.enabled ? L"" : L"[Excluded] ") + layout.name;
+        const auto label = std::wstring(layout.enabled ? L"" : Ui::Text(L"[Excluded] ", L"[Исключена] ")) + layout.name;
         SendDlgItemMessage(dialog, IDC_LAYOUTS, LB_ADDSTRING, 0, (LPARAM)label.c_str());
     }
     SendDlgItemMessage(dialog, IDC_LAYOUTS, LB_SETCURSEL, selected, 0);
@@ -305,7 +352,8 @@ void BrowseForIgnoredApp(HWND dialog, SettingsDialogData& data)
     WCHAR path[MAX_PATH] = L"";
     OPENFILENAME picker = {sizeof(picker)};
     picker.hwndOwner = dialog;
-    picker.lpstrFilter = L"Applications (*.exe)\0*.exe\0\0";
+    picker.lpstrTitle = Ui::Text(L"Add an ignored application", L"Добавить приложение в исключения");
+    picker.lpstrFilter = Ui::Text(L"Applications (*.exe)\0*.exe\0\0", L"Приложения (*.exe)\0*.exe\0\0");
     picker.lpstrFile = path;
     picker.nMaxFile = _countof(path);
     picker.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
@@ -320,6 +368,11 @@ INT_PTR CALLBACK SettingsProc(HWND dialog, UINT message, WPARAM wParam, LPARAM l
     if (message == WM_INITDIALOG) {
         auto& context = *(DialogContext*)lParam;
         SetWindowLongPtr(dialog, DWLP_USER, lParam);
+        LocalizeDialog(dialog);
+        AddChoice(dialog, IDC_UI_LANGUAGE, Ui::Text(L"Windows default", L"Как в Windows"), (UINT)Ui::Language::Windows);
+        AddChoice(dialog, IDC_UI_LANGUAGE, L"English", (UINT)Ui::Language::English);
+        AddChoice(dialog, IDC_UI_LANGUAGE, L"Русский", (UINT)Ui::Language::Russian);
+        SelectChoice(dialog, IDC_UI_LANGUAGE, (UINT)context.data.options.language);
         FillShortcutChoices(dialog);
         ShowShortcuts(dialog, context.data.options.shortcuts);
         std::array<Shortcut, ShortcutCount> shortcuts;
@@ -403,6 +456,7 @@ INT_PTR CALLBACK SettingsProc(HWND dialog, UINT message, WPARAM wParam, LPARAM l
         data.options.correctLastWord = IsDlgButtonChecked(dialog, IDC_CORRECT_WORD) == BST_CHECKED;
         data.options.caretIndicator = IsDlgButtonChecked(dialog, IDC_CARET) == BST_CHECKED;
         data.options.soundFeedback = IsDlgButtonChecked(dialog, IDC_SOUND) == BST_CHECKED;
+        data.options.language = Ui::DecodeLanguage(GetChoice(dialog, IDC_UI_LANGUAGE));
         EndDialog(dialog, IDOK);
         return TRUE;
     case IDCANCEL:

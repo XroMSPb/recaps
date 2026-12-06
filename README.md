@@ -11,6 +11,8 @@ Pressing Shift-CapsLock cycles the case of the selected text or current field (l
 
 Right-click the tray icon and open **Settings** to enable, disable or reassign the shortcuts, choose and reorder the layouts in the cycle, and manage ignored applications, sound and the caret indicator. **Restore default shortcuts** resets the three action shortcuts and the two Alt+Shift assignments.
 
+Use **Interface language** in Settings to choose English, Russian, or the Windows display language. In Russian the setting is called **Язык интерфейса**.
+
 The tray icon shows the language the active window is using, so you can tell at a glance what typing will produce. When switching layouts, a subtle floating badge briefly appears near your text caret or cursor showing the active language.
 
 The menu on that icon also lets you:
@@ -18,6 +20,7 @@ The menu on that icon also lets you:
 - Pause Recaps when CapsLock has to be CapsLock for a while.
 - Start Recaps with Windows normally or as Administrator (via Task Scheduler, allowing it to work inside elevated tools like Windows Terminal, Task Manager, etc. without UAC prompts).
 - Open Settings or quickly ignore the current active application.
+- Open Diagnostics to see the last shortcut, layout request and text operation. The dialog shows statuses without recording typed text.
 
 By default LeftAlt-LeftShift selects the first enabled layout in the cycle and
 RightAlt-RightShift selects the second. Settings can assign a specific layout
@@ -49,8 +52,20 @@ Eli Golovinsky
 http://www.gooli.org/
 
 
+Regression checks
+------------------------------------
+
+Run `powershell -File tests/run.ps1 -Platform x64` or change the platform to
+`Win32`. The checks use simulated keyboard and clipboard events, so they can
+run without editing the desktop clipboard or sending keys to open applications.
+
 Revision history
 ------------------------------------
+0.14	Added a Russian interface and installer, and a language selector in Settings.
+
+0.13	Kept newer clipboard copies during text correction, added diagnostics
+	and automated checks for shortcuts, focus changes and clipboard updates.
+
 0.12	Fixed last-word correction for words containing punctuation keys,
 	such as Lj,hsq typed instead of Добрый.
 

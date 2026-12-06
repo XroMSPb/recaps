@@ -2,7 +2,7 @@
 setlocal
 
 :: Keep VERSION in sync with version.h and with AppVersion in setup.iss
-set VERSION=0.12
+set VERSION=0.14
 set CONFIG=Release
 set PLATFORMS=Win32 x64
 

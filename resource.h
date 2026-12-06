@@ -26,6 +26,18 @@
 #define IDC_IGNORE_ACTIVE               1020
 #define IDC_CARET                       1021
 #define IDC_SOUND                       1022
+#define IDC_UI_LANGUAGE                 1023
+#define IDC_SHORTCUT_GROUP              1024
+#define IDC_SWITCH_LABEL                1025
+#define IDC_CORRECT_LABEL               1026
+#define IDC_CASE_LABEL                  1027
+#define IDC_WORD_HINT                   1028
+#define IDC_LAYOUT_GROUP                1029
+#define IDC_LEFT_LABEL                  1030
+#define IDC_RIGHT_LABEL                 1031
+#define IDC_IGNORED_GROUP               1032
+#define IDC_GENERAL_GROUP               1033
+#define IDC_UI_LANGUAGE_LABEL           1034
 
 // Next default values for new objects
 // 
@@ -33,7 +45,7 @@
 #ifndef APSTUDIO_READONLY_SYMBOLS
 #define _APS_NEXT_RESOURCE_VALUE        103
 #define _APS_NEXT_COMMAND_VALUE         40001
-#define _APS_NEXT_CONTROL_VALUE         1023
+#define _APS_NEXT_CONTROL_VALUE         1035
 #define _APS_NEXT_SYMED_VALUE           101
 #endif
 #endif

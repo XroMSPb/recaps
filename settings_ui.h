@@ -1,5 +1,6 @@
 #pragma once
 
+#include "localization.h"
 #include <array>
 #include <string>
 #include <vector>
@@ -30,6 +31,7 @@ struct RecapsOptions {
     bool correctLastWord = false;
     bool caretIndicator = true;
     bool soundFeedback = false;
+    Ui::Language language = Ui::Language::Windows;
 };
 
 struct SettingsLayout {
